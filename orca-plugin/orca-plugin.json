@@ -1,0 +1,95 @@
+{
+  "manifestVersion": 2,
+  "id": "gravityhub-switcher",
+  "name": "GravityHub 多账号调度",
+  "version": "0.2.0",
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "description": "直连本地 GravityHub，在 Orca 侧边栏查看 Antigravity 账号配额与代理状态，支持一键同步健康号到 Orca 原生账号列表、新开多账号隔离 agy 终端、无重启切换原生主号，以及自动拦截 Orca 启动并注入隔离环境。",
+  "engines": {
+    "orca": ">=1.4.250"
+  },
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "gravityhub-accounts",
+        "title": "GravityHub",
+        "icon": "layers",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "hooks": [
+      {
+        "event": "agent.launch.before",
+        "onError": "pass"
+      }
+    ],
+    "commands": [
+      {
+        "id": "gravityhub.openPanel",
+        "title": "GravityHub：打开账号面板"
+      },
+      {
+        "id": "gravityhub.refresh",
+        "title": "GravityHub：刷新账号配额"
+      },
+      {
+        "id": "gravityhub.syncOrca",
+        "title": "GravityHub：同步健康号到 Orca 原生列表"
+      },
+      {
+        "id": "gravityhub.launchAuto",
+        "title": "GravityHub：新开隔离 agy 终端（自动选优号）"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "gh-status",
+        "text": "GH · 待连接",
+        "icon": "layers",
+        "tone": "neutral",
+        "tooltip": "点击打开 GravityHub 账号与切号面板",
+        "command": "gravityhub.openPanel"
+      }
+    ],
+    "settings": [
+      {
+        "key": "bridgeUrl",
+        "title": "GravityHub 本地接口地址",
+        "description": "默认连接本机 GravityHub 内置 HTTP 桥接端口。",
+        "type": "string",
+        "default": "http://127.0.0.1:3428",
+        "placeholder": "http://127.0.0.1:3428"
+      },
+      {
+        "key": "launchMode",
+        "title": "Orca 启动 Antigravity 时的账号策略",
+        "description": "默认跟随系统主窗账号（Windows 下 agy CLI 与主窗共享系统凭据，不影响独立桌面副窗）。",
+        "type": "string",
+        "default": "off",
+        "enum": ["off", "pinned", "auto"],
+        "enumLabels": [
+          "跟随系统主窗账号（默认推荐）",
+          "固定使用面板锁定的指定账号",
+          "自动分配隔离槽位（macOS/Linux 多号 CLI）"
+        ]
+      },
+      {
+        "key": "useAccountProxy",
+        "title": "注入账号专属独立代理出口",
+        "description": "开启后，若账号在 GravityHub 中绑定了独立代理端口，自动注入 HTTPS_PROXY / HTTP_PROXY / ALL_PROXY，降低同 IP 并发关联风险。",
+        "type": "boolean",
+        "default": true
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "terminal:send" },
+    { "kind": "notifications:show" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" }
+  ]
+}

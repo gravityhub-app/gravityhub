@@ -1,0 +1,197 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag (e.g. v0.2.1). Required when triggered manually.'
+        required: false
+        type: string
+      build_windows:
+        description: 'Build Windows x64 NSIS installer'
+        required: false
+        default: true
+        type: boolean
+      build_macos:
+        description: 'Build macOS Apple Silicon / Universal bundle'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare-release:
+    name: Ensure GitHub Release Exists
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - name: Resolve tag & create draft/release placeholder if missing
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if ! gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "${{ github.repository }}" --title "GravityHub $TAG" --generate-notes
+          fi
+
+  build-windows:
+    name: Build Windows (x64 NSIS)
+    needs: [prepare-release]
+    if: github.event_name == 'push' || inputs.build_windows
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      VITE_ENABLE_GATEWAY: 'false'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 'src-tauri'
+
+      - name: Build Tauri Windows bundle
+        shell: pwsh
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $env:RUSTFLAGS = "--remap-path-prefix=${{ github.workspace }}=/src --remap-path-prefix=$($env:USERPROFILE)=/home/builder --remap-path-prefix=$cargoHome=/.cargo"
+          npm run tauri build -- --bundles nsis
+
+      - name: Collect Windows artifacts & checksums
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Get-ChildItem -Path src-tauri/target/release/bundle/nsis -Filter "*.exe" | Copy-Item -Destination release-assets
+          $lines = @()
+          Get-ChildItem -Path release-assets -File | ForEach-Object {
+            $h = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $lines += "$h  $($_.Name)"
+          }
+          [IO.File]::WriteAllLines("$PWD/release-assets/SHA256SUMS-windows.txt", $lines, [Text.UTF8Encoding]::new($false))
+
+      - name: Attest Windows build provenance
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-checksums: 'release-assets/SHA256SUMS-windows.txt'
+
+      - name: Upload Windows assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path release-assets -File | ForEach-Object { $_.FullName }
+          gh release upload "$env:TAG" $files -R "${{ github.repository }}" --clobber
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  build-macos:
+    name: Build macOS (DMG & App)
+    needs: [prepare-release]
+    if: github.event_name == 'push' || inputs.build_macos
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      VITE_ENABLE_GATEWAY: 'false'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 'src-tauri'
+
+      - name: Build Tauri macOS universal bundle
+        run: |
+          CARGO_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          export RUSTFLAGS="--remap-path-prefix=${{ github.workspace }}=/src --remap-path-prefix=$HOME=/home/builder --remap-path-prefix=$CARGO_DIR=/.cargo"
+          npm run tauri build -- --target universal-apple-darwin --bundles dmg,app
+
+      - name: Collect macOS artifacts & checksums
+        run: |
+          mkdir -p release-assets
+          find src-tauri/target/universal-apple-darwin/release/bundle/dmg -name "*.dmg" -exec cp "{}" release-assets/ \;
+          tar -czf release-assets/GravityHub-macos-universal.app.tar.gz -C src-tauri/target/universal-apple-darwin/release/bundle/macos GravityHub.app
+          (cd release-assets && shasum -a 256 * > ../SHA256SUMS-macos.txt)
+          mv SHA256SUMS-macos.txt release-assets/SHA256SUMS-macos.txt
+
+      - name: Attest macOS build provenance
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-checksums: 'release-assets/SHA256SUMS-macos.txt'
+
+      - name: Upload macOS assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          gh release upload "$TAG" release-assets/* -R "${{ github.repository }}" --clobber
+
+  finalize-checksums:
+    name: Merge SHA256SUMS.txt
+    needs: [prepare-release, build-windows, build-macos]
+    if: always() && (needs.build-windows.result == 'success' || needs.build-macos.result == 'success')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Download release checksums & publish unified SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          mkdir -p sums
+          gh release download "$TAG" -R "${{ github.repository }}" --pattern "SHA256SUMS-*.txt" --dir sums || true
+          if ls sums/SHA256SUMS-*.txt 1> /dev/null 2>&1; then
+            cat sums/SHA256SUMS-*.txt | sort -u > sums/SHA256SUMS.txt
+            gh release upload "$TAG" sums/SHA256SUMS.txt -R "${{ github.repository }}" --clobber
+          fi

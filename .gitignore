@@ -1,0 +1,14 @@
+node_modules/
+dist/
+release/
+dist-release/
+*.dmg
+*.exe
+*.msi
+src-tauri/target/
+*.log
+.DS_Store
+Thumbs.db
+.env
+.env.local
+deploy/cloudflare-worker/wrangler.local.toml

@@ -1,0 +1,21 @@
+name = "gravityhub-hub"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+# [可选] 个人零知识多设备同步（只绑 SYNC_KV 也能独立运行）
+# wrangler kv namespace create SYNC_KV
+[[kv_namespaces]]
+binding = "SYNC_KV"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+# [可选] 家庭组治理看板与防篡改账本（Cloudflare D1 永久免费层：10万次写/天、500万次读/天）
+# wrangler d1 create gravityhub-family
+[[d1_databases]]
+binding = "FAMILY_DB"
+database_name = "gravityhub-family"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+# 后台离线巡检（哪怕组长电脑关机，每 10 分钟仍自动巡检并推 Webhook）
+[triggers]
+crons = ["*/10 * * * *"]

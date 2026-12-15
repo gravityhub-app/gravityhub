@@ -1,0 +1,151 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
+      - '.github/ISSUE_TEMPLATE/**'
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
+      - '.github/ISSUE_TEMPLATE/**'
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Static Audit, Frontend Build & Rust Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      VITE_ENABLE_GATEWAY: 'false'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Clean-room security & compliance static audit
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          from pathlib import Path
+
+          forbidden_literals = [
+              "GOCS" + "PX-",
+              "107100" + "6060591",
+              "ihe" + "rai",
+              "melt" + "emi",
+              "yul" + "ong",
+              "qjp" + "964",
+              "orange" + "02201",
+              "veerab" + "hadra",
+              "gitee" + ".com",
+              "cloak_external" + "_agent",
+              "gemini_" + "gateway",
+              "sk-" + "gravityhub-",
+              "mag" + "pie",
+              "mi" + "homo",
+              "proxy_" + "gateway",
+              "proxy_" + "pool",
+              "agent_" + "injector",
+              "/api/" + "gateway/",
+              "Melte" + "mi964",
+              "libappindicator3-" + "dev",
+              "127.0.0.1:3428/" + "v1",
+              "kel" + "aod",
+              "v1internal:" + "streamGenerateContent",
+              "machine" + "ID",
+              "ant-" + "did",
+              "d:" + "\\" + "programs",
+              "d:/" + "programs",
+          ]
+          forbidden_cn = [
+              chr(0x9632) + chr(0x5c01),
+              chr(0x53cd) + chr(0x4ee3),
+              chr(0x53cd) + chr(0x6307) + chr(0x7eb9),
+              chr(0x7834) + chr(0x89e3),
+              chr(0x8585) + chr(0x7f8a) + chr(0x6bdb),
+          ]
+          forbidden_exts = {".exe", ".dll", ".dylib", ".so", ".dmg", ".db", ".enc", ".key"}
+          skip_dirs = {".git", "node_modules", "dist", "target"}
+
+          forbidden_paths = [
+              "src-tauri/src/" + "gemini_" + "gateway.rs",
+              "src-tauri/src/" + "agent_" + "injector.rs",
+              "src-tauri/src/" + "proxy_" + "pool.rs",
+              "src/pages/" + "Gateway" + "Page.tsx",
+              "src-tauri/specs",
+              ".env",
+          ]
+          hits = [f"FORBIDDEN_PATH: {fp}" for fp in forbidden_paths if Path(fp).exists()]
+          email_re = re.compile(r"[A-Za-z0-9._%+-]+@gmail\.com", re.I)
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if d not in skip_dirs]
+              for fn in files:
+                  p = Path(root) / fn
+                  if p.suffix.lower() in forbidden_exts:
+                      hits.append(f"FORBIDDEN_EXT: {p}")
+                      continue
+                  try:
+                      text = p.read_text(encoding="utf-8")
+                  except Exception:
+                      continue
+                  lower = text.lower()
+                  for lit in forbidden_literals:
+                      if lit.lower() in lower:
+                          hits.append(f"LITERAL({lit}) in {p}")
+                  for m in email_re.findall(text):
+                      hits.append(f"NON_PLACEHOLDER_EMAIL({m}) in {p}")
+                  for word in forbidden_cn:
+                      if word in text:
+                          hits.append(f"CN_TERM in {p}")
+
+          if hits:
+              print("\n".join(hits))
+              sys.exit(1)
+          print("Static audit passed with 0 hits.")
+          PY
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install frontend dependencies & verify build
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm run build
+
+      - name: Install Tauri Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libgtk-3-dev \
+            libssl-dev \
+            pkg-config \
+            build-essential \
+            patchelf
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 'src-tauri'
+
+      - name: Run Rust unit tests (Zero-Proxy)
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib --locked
