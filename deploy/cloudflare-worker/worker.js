@@ -238,10 +238,17 @@ async function handleRelayRequest(request, env, parts) {
         metadata: { updated_at: now, size: buf.byteLength },
       });
       const map = await readOrMigrateBucketIndex(env, bucketId, false);
-      map[deviceId] = { updated_at: now, size: buf.byteLength };
-      await env.SYNC_KV.put(idxKey, JSON.stringify({ v: 1, devices: map }), {
-        expirationTtl: TTL_SECONDS,
-      });
+      const prevMeta = map[deviceId];
+      const skipIdxWrite =
+        prevMeta &&
+        Number(prevMeta.size || 0) === buf.byteLength &&
+        now - Number(prevMeta.updated_at || 0) < 120;
+      if (!skipIdxWrite) {
+        map[deviceId] = { updated_at: now, size: buf.byteLength };
+        await env.SYNC_KV.put(idxKey, JSON.stringify({ v: 1, devices: map }), {
+          expirationTtl: TTL_SECONDS,
+        });
+      }
       return jsonResp({ ok: true, updated_at: now, size: buf.byteLength });
     }
     if (request.method === 'DELETE') {
@@ -304,7 +311,10 @@ async function sendWebhookAlert(webhookUrl, title, text, meta = {}) {
 
 /* ==================== Part 3: Family Group D1 Governance Engine ==================== */
 
+let _familySchemaEnsured = false;
+
 async function ensureFamilySchema(db) {
+  if (_familySchemaEnsured) return;
   // Idempotent lightweight safeguard so freshly bound empty D1 works immediately even if user forgot migration.
   const stmts = [
     `CREATE TABLE IF NOT EXISTS family_groups (id TEXT PRIMARY KEY, name TEXT NOT NULL, manager_name TEXT NOT NULL, manager_email_masked TEXT NOT NULL DEFAULT '', plan_tier TEXT NOT NULL DEFAULT '', rules_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
@@ -319,6 +329,7 @@ async function ensureFamilySchema(db) {
     `CREATE TABLE IF NOT EXISTS family_audit_events (id INTEGER PRIMARY KEY AUTOINCREMENT, group_id TEXT NOT NULL, member_id TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, severity TEXT NOT NULL DEFAULT 'info', summary TEXT NOT NULL, detail_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL)`,
   ];
   await db.batch(stmts.map((s) => db.prepare(s)));
+  _familySchemaEnsured = true;
 }
 
 async function authenticateMember(request, db) {
@@ -1165,6 +1176,7 @@ async function handleFamilyRequest(request, env, parts, url) {
       .run();
 
     // 2. Ingest monotonic MAX() usage buckets (respecting joined_at time wall & verified email lock)
+    // Pre-fetch existing buckets in a single query to skip unchanged history rows (0 D1 writes when unchanged).
     const joinHourFloor =
       Number(authMember.joined_at || 0) > 0
         ? Math.floor(Number(authMember.joined_at) / HOUR_SECS) * HOUR_SECS
@@ -1174,47 +1186,78 @@ async function handleFamilyRequest(request, env, parts, url) {
     let wipeDetected = false;
 
     if (emailMatches && buckets.length > 0) {
+      let minHour = Number.MAX_SAFE_INTEGER;
       for (const b of buckets) {
-        const hourTs = Math.floor(Number(b.hour_ts || 0) / HOUR_SECS) * HOUR_SECS;
-        const model = String(b.model || '').trim().slice(0, 80);
-        if (!hourTs || !model || hourTs < joinHourFloor) continue;
-        const pool = b.pool === 'third_party' ? 'third_party' : classifyPool(model);
-        const reqs = Math.max(0, Math.round(Number(b.requests || 0)));
-        const inTok = Math.max(0, Math.round(Number(b.input_tokens || 0)));
-        const outTok = Math.max(0, Math.round(Number(b.output_tokens || 0)));
-        const cacheTok = Math.max(0, Math.round(Number(b.cache_read_tokens || 0)));
-        const costUsd = Math.max(0, Number(b.cost_usd || 0));
-
-        const existing = await db
+        const hts = Math.floor(Number(b.hour_ts || 0) / HOUR_SECS) * HOUR_SECS;
+        if (hts >= joinHourFloor && hts < minHour) minHour = hts;
+      }
+      if (minHour < Number.MAX_SAFE_INTEGER) {
+        const existingRes = await db
           .prepare(
-            'SELECT input_tokens, output_tokens, cost_usd FROM family_usage_buckets WHERE group_id = ? AND member_id = ? AND device_id = ? AND hour_ts = ? AND model = ?',
+            'SELECT hour_ts, model, requests, input_tokens, output_tokens, cache_read_tokens, cost_usd FROM family_usage_buckets WHERE group_id = ? AND member_id = ? AND device_id = ? AND hour_ts >= ?',
           )
-          .bind(authMember.group_id, authMember.id, deviceId, hourTs, model)
-          .first();
-
-        if (existing) {
-          const prevTok = Number(existing.input_tokens || 0) + Number(existing.output_tokens || 0);
-          const nextTok = inTok + outTok;
-          if ((prevTok > 1000 && nextTok < prevTok * 0.85) || (Number(existing.cost_usd || 0) > 0.05 && costUsd < Number(existing.cost_usd) * 0.85)) {
-            wipeDetected = true;
-          }
+          .bind(authMember.group_id, authMember.id, deviceId, minHour)
+          .all();
+        const existingMap = new Map();
+        for (const r of existingRes.results || []) {
+          existingMap.set(`${Number(r.hour_ts)}|${String(r.model)}`, r);
         }
 
-        await db
-          .prepare(
-            `INSERT INTO family_usage_buckets (group_id, member_id, device_id, hour_ts, model, pool, requests, input_tokens, output_tokens, cache_read_tokens, cost_usd, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(group_id, member_id, device_id, hour_ts, model) DO UPDATE SET
-               requests = MAX(requests, excluded.requests),
-               input_tokens = MAX(input_tokens, excluded.input_tokens),
-               output_tokens = MAX(output_tokens, excluded.output_tokens),
-               cache_read_tokens = MAX(cache_read_tokens, excluded.cache_read_tokens),
-               cost_usd = MAX(cost_usd, excluded.cost_usd),
-               updated_at = excluded.updated_at`,
-          )
-          .bind(authMember.group_id, authMember.id, deviceId, hourTs, model, pool, reqs, inTok, outTok, cacheTok, costUsd, ts)
-          .run();
-        acceptedBuckets += 1;
+        const bucketStmts = [];
+        for (const b of buckets) {
+          const hourTs = Math.floor(Number(b.hour_ts || 0) / HOUR_SECS) * HOUR_SECS;
+          const model = String(b.model || '').trim().slice(0, 80);
+          if (!hourTs || !model || hourTs < joinHourFloor) continue;
+          const pool = b.pool === 'third_party' ? 'third_party' : classifyPool(model);
+          const reqs = Math.max(0, Math.round(Number(b.requests || 0)));
+          const inTok = Math.max(0, Math.round(Number(b.input_tokens || 0)));
+          const outTok = Math.max(0, Math.round(Number(b.output_tokens || 0)));
+          const cacheTok = Math.max(0, Math.round(Number(b.cache_read_tokens || 0)));
+          const costUsd = Math.max(0, Number(b.cost_usd || 0));
+
+          const existing = existingMap.get(`${hourTs}|${model}`);
+          if (existing) {
+            const prevReqs = Number(existing.requests || 0);
+            const prevIn = Number(existing.input_tokens || 0);
+            const prevOut = Number(existing.output_tokens || 0);
+            const prevCache = Number(existing.cache_read_tokens || 0);
+            const prevCost = Number(existing.cost_usd || 0);
+            const prevTok = prevIn + prevOut;
+            const nextTok = inTok + outTok;
+            if ((prevTok > 1000 && nextTok < prevTok * 0.85) || (prevCost > 0.05 && costUsd < prevCost * 0.85)) {
+              wipeDetected = true;
+            }
+            if (
+              reqs <= prevReqs &&
+              inTok <= prevIn &&
+              outTok <= prevOut &&
+              cacheTok <= prevCache &&
+              costUsd <= prevCost + 1e-6
+            ) {
+              continue;
+            }
+          }
+
+          bucketStmts.push(
+            db
+              .prepare(
+                `INSERT INTO family_usage_buckets (group_id, member_id, device_id, hour_ts, model, pool, requests, input_tokens, output_tokens, cache_read_tokens, cost_usd, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(group_id, member_id, device_id, hour_ts, model) DO UPDATE SET
+                   requests = MAX(requests, excluded.requests),
+                   input_tokens = MAX(input_tokens, excluded.input_tokens),
+                   output_tokens = MAX(output_tokens, excluded.output_tokens),
+                   cache_read_tokens = MAX(cache_read_tokens, excluded.cache_read_tokens),
+                   cost_usd = MAX(cost_usd, excluded.cost_usd),
+                   updated_at = excluded.updated_at`,
+              )
+              .bind(authMember.group_id, authMember.id, deviceId, hourTs, model, pool, reqs, inTok, outTok, cacheTok, costUsd, ts),
+          );
+          acceptedBuckets += 1;
+        }
+        if (bucketStmts.length > 0) {
+          await db.batch(bucketStmts);
+        }
       }
     }
 
@@ -1226,9 +1269,19 @@ async function handleFamilyRequest(request, env, parts, url) {
       }
     }
 
-    // 3. Ingest official shared-pool quota witnesses
+    // 3. Ingest official shared-pool quota witnesses (skip unchanged within 30 min)
     const witnesses = Array.isArray(body.witnesses) ? body.witnesses.slice(0, 12) : [];
     if (emailMatches && witnesses.length > 0) {
+      const prevWitRes = await db
+        .prepare('SELECT pool_key, remaining_pct, reset_at, plan_tier, observed_at FROM family_quota_witnesses WHERE group_id = ? AND member_id = ?')
+        .bind(authMember.group_id, authMember.id)
+        .all();
+      const prevWitMap = new Map();
+      for (const pw of prevWitRes.results || []) {
+        prevWitMap.set(String(pw.pool_key), pw);
+      }
+      const witStmts = [];
+      let nextGroupPlan = '';
       for (const w of witnesses) {
         const poolKey = String(w.pool_key || '').trim();
         if (!['gemini-5h', 'gemini-7d', '3p-5h', '3p-7d'].includes(poolKey)) continue;
@@ -1236,21 +1289,40 @@ async function handleFamilyRequest(request, env, parts, url) {
         if (!Number.isFinite(pct)) continue;
         const resetAt = Math.max(0, Math.round(Number(w.reset_at || 0)));
         const planTier = String(w.plan_tier || '').slice(0, 32);
-        await db
-          .prepare(
-            `INSERT INTO family_quota_witnesses (group_id, member_id, pool_key, remaining_pct, reset_at, plan_tier, observed_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(group_id, member_id, pool_key) DO UPDATE SET
-               remaining_pct = excluded.remaining_pct,
-               reset_at = excluded.reset_at,
-               plan_tier = CASE WHEN excluded.plan_tier != '' THEN excluded.plan_tier ELSE plan_tier END,
-               observed_at = excluded.observed_at`,
-          )
-          .bind(authMember.group_id, authMember.id, poolKey, pct, resetAt, planTier, ts)
-          .run();
-        if (authMember.role === 'manager' && planTier && planTier !== group.plan_tier) {
-          await db.prepare('UPDATE family_groups SET plan_tier = ?, updated_at = ? WHERE id = ?').bind(planTier, ts, group.id).run();
+        const prevW = prevWitMap.get(poolKey);
+        if (
+          prevW &&
+          Math.abs(pct - Number(prevW.remaining_pct ?? -1)) < 0.1 &&
+          resetAt === Number(prevW.reset_at || 0) &&
+          (!planTier || planTier === String(prevW.plan_tier || '')) &&
+          ts - Number(prevW.observed_at || 0) < 1800
+        ) {
+          continue;
         }
+        witStmts.push(
+          db
+            .prepare(
+              `INSERT INTO family_quota_witnesses (group_id, member_id, pool_key, remaining_pct, reset_at, plan_tier, observed_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(group_id, member_id, pool_key) DO UPDATE SET
+                 remaining_pct = excluded.remaining_pct,
+                 reset_at = excluded.reset_at,
+                 plan_tier = CASE WHEN excluded.plan_tier != '' THEN excluded.plan_tier ELSE plan_tier END,
+                 observed_at = excluded.observed_at`,
+            )
+            .bind(authMember.group_id, authMember.id, poolKey, pct, resetAt, planTier, ts),
+        );
+        if (authMember.role === 'manager' && planTier && planTier !== group.plan_tier) {
+          nextGroupPlan = planTier;
+        }
+      }
+      if (nextGroupPlan) {
+        witStmts.push(
+          db.prepare('UPDATE family_groups SET plan_tier = ?, updated_at = ? WHERE id = ?').bind(nextGroupPlan, ts, group.id),
+        );
+      }
+      if (witStmts.length > 0) {
+        await db.batch(witStmts);
       }
     }
 
@@ -1289,6 +1361,7 @@ async function handleFamilyRequest(request, env, parts, url) {
       email_matches: emailMatches,
       lock_state: board?.my_lock_state || { locked_pools: [], reason: '' },
       alignment: selfRow?.alignment || null,
+      board: board || null,
     });
   }
 

@@ -1,9 +1,11 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertCircle,
   ArrowUpCircle,
+  Check,
   CheckCircle2,
   Clock,
+  Copy,
   Download,
   Loader2,
   RefreshCw,
@@ -64,6 +66,8 @@ export function UpdateModal({
   onToggleSilentAutoInstall,
   onOpenSettings,
 }: UpdateModalProps) {
+  const [copiedDownloadUrl, setCopiedDownloadUrl] = useState(false);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -73,6 +77,12 @@ export function UpdateModal({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose]);
+
+  useEffect(() => {
+    if (!copiedDownloadUrl) return;
+    const timer = window.setTimeout(() => setCopiedDownloadUrl(false), 1500);
+    return () => window.clearTimeout(timer);
+  }, [copiedDownloadUrl]);
 
   const isBusy = checking || installing || status.state === 'downloading' || status.state === 'installing';
   const hasUpdate = status.has_update && Boolean(status.latest_version);
@@ -302,23 +312,47 @@ export function UpdateModal({
             </button>
 
             {canInstallDirectly ? (
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={isBusy}
-                onClick={onInstallNow}
-              >
-                {installing || status.state === 'downloading' || status.state === 'installing' ? (
-                  <Loader2 size={13} className="spin" />
-                ) : (
-                  <Download size={13} />
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                {status.download_url && (
+                  <button
+                    type="button"
+                    className="btn"
+                    title={`复制更新包下载链接：${status.download_url}`}
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(status.download_url || '');
+                        setCopiedDownloadUrl(true);
+                      } catch {
+                        // ignore clipboard errors
+                      }
+                    }}
+                  >
+                    {copiedDownloadUrl ? (
+                      <Check size={13} style={{ color: 'var(--status-ok)' }} />
+                    ) : (
+                      <Copy size={13} />
+                    )}
+                    <span>{copiedDownloadUrl ? '已复制链接' : '复制下载链接'}</span>
+                  </button>
                 )}
-                <span>
-                  {installing || status.state === 'downloading' || status.state === 'installing'
-                    ? '正在更新...'
-                    : `立即更新至 v${status.latest_version}`}
-                </span>
-              </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={isBusy}
+                  onClick={onInstallNow}
+                >
+                  {installing || status.state === 'downloading' || status.state === 'installing' ? (
+                    <Loader2 size={13} className="spin" />
+                  ) : (
+                    <Download size={13} />
+                  )}
+                  <span>
+                    {installing || status.state === 'downloading' || status.state === 'installing'
+                      ? '正在更新...'
+                      : `立即更新至 v${status.latest_version}`}
+                  </span>
+                </button>
+              </div>
             ) : (
               <span
                 style={{

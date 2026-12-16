@@ -2,6 +2,18 @@
 
 All notable changes to GravityHub will be documented in this file.
 
+## [0.3.1] - 2026-12-16
+
+### Changed & Optimized
+- **Cloudflare D1 & KV Quota Reduction (90%+)**:
+  - Switched Family Group background sync to 10 minutes with incremental dirty-bucket reporting (6h full reconciliation fallback) and inline `board` response inside `POST /v1/family/report` to eliminate redundant `GET /board` calls.
+  - Updated Cloudflare Worker (`worker.js`) to batch single-`SELECT` + diff-skip unchanged buckets (`0` D1 row writes when unchanged), batch witness updates, cache schema checks per isolate, and skip redundant KV index writes while reducing default Cron triggers from 10m to 30m.
+  - Updated personal Cloud Sync default interval to 15 minutes (`30m` option added) with an explicit KV daily free-tier warning banner when high-frequency intervals (`< 10m`) are selected.
+- **Plain-Language Family UI & Dual Open + Copy Links**:
+  - Replaced internal enum strings (`warn_only`, `MEMBER_JOINED`, `--headless`, `0-Token Hook`) with clear localized labels across the Family dashboard, audit log, and collapsible local resilience panel (LAN endpoint stays hidden unless enabled).
+  - Elevated Family sub-tabs into a dedicated top navigation bar (`用量总览` / `邀请与规则` / `异常排查`).
+  - Added unified `ExternalLinkActions` (one-click open + one-click copy URL) for role-aware Google Family (`myaccount.google.com/family/details`), Google One sharing (`one.google.com/settings`), Cloudflare Workers Console, and full onboarding invite guides.
+
 ## [0.3.0] - 2026-12-16
 
 ### Added

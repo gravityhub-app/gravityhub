@@ -1192,16 +1192,22 @@ export function SettingsPage({
             <select
               className="select"
               style={{ height: 26, fontSize: 11.5, padding: '0 8px' }}
-              value={peerSync.auto_sync_interval_mins || 3}
-              onChange={(e) => updatePeerSync({ auto_sync_interval_mins: Number(e.target.value) || 3 })}
-              title="后台自动双向同步频率（增量包仅 1~2KB）"
+              value={peerSync.auto_sync_interval_mins || 15}
+              onChange={(e) => updatePeerSync({ auto_sync_interval_mins: Number(e.target.value) || 15 })}
+              title="后台自动双向同步频率（Cloudflare 免费 KV 限 1,000 次写入/天，云端推荐 15 分钟）"
             >
-              <option value={1}>每 1 分钟（准实时）</option>
-              <option value={3}>每 3 分钟（推荐）</option>
+              <option value={1}>每 1 分钟（极速 · 高频耗 KV）</option>
+              <option value={3}>每 3 分钟（内网直连推荐）</option>
               <option value={5}>每 5 分钟</option>
-              <option value={15}>每 15 分钟</option>
+              <option value={15}>每 15 分钟（云端省额度推荐）</option>
+              <option value={30}>每 30 分钟（超省额度）</option>
             </select>
           </div>
+          {(peerSync.sync_mode || 'direct') === 'cloud' && (peerSync.auto_sync_interval_mins || 15) < 10 && (
+            <div style={{ fontSize: 11, color: 'var(--status-warn)' }}>
+              提示：Cloudflare KV 免费版每天限 1,000 次写入，高频写入会快速耗尽当日额度，云端模式建议调整为 15 或 30 分钟。
+            </div>
+          )}
           {(snapshot.settings.peer_sync?.last_sync_summary || peerSync.last_sync_summary) && (
             <div style={{ fontSize: 11.5, color: 'var(--status-ok)' }}>
               最近同步：{snapshot.settings.peer_sync?.last_sync_summary || peerSync.last_sync_summary}

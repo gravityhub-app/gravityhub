@@ -2018,6 +2018,7 @@ pub fn ingest_report_in_db(
             "email_matches": email_matches,
             "lock_state": board["my_lock_state"],
             "alignment": self_row.map(|r| r["alignment"].clone()).unwrap_or(Value::Null),
+            "board": board,
         }),
         webhooks_to_send,
     ))

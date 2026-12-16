@@ -1932,8 +1932,8 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
                 }
             }
 
-            // Periodic silent family-group pure-numeric sync & heartbeat (~3 minutes)
-            if tick == 6 || tick % 45 == 0 {
+            // Periodic silent family-group pure-numeric sync & heartbeat (~10 minutes)
+            if tick == 6 || tick % 150 == 0 {
                 let st = state.clone();
                 tauri::async_runtime::spawn(async move {
                     crate::family_sync::sync_all_family_groups(&st).await;

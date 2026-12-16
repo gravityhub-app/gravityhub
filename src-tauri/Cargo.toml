@@ -1,6 +1,6 @@
 [package]
 name = "gravityhub"
-version = "0.3.0"
+version = "0.3.1"
 description = "GravityHub - Local-First, Zero-Proxy Workspace Orchestrator & Exact Token Accounting Hub"
 authors = ["GravityHub"]
 edition = "2021"

@@ -5,10 +5,11 @@ import {
   BellRing,
   Bot,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Cloud,
   Copy,
   Eye,
-  ExternalLink,
   HardDrive,
   Link2,
   Loader2,
@@ -25,6 +26,7 @@ import {
   Users,
 } from 'lucide-react';
 import { api } from '../api';
+import { ExternalLinkActions } from '../components/ExternalLinkActions';
 import type {
   AccountView,
   DecodedInvitePreview,
@@ -33,6 +35,55 @@ import type {
   FamilyMemberBoardRow,
   FamilyPoolSummary,
 } from '../types';
+
+const GOOGLE_FAMILY_DETAILS_URL = 'https://myaccount.google.com/family/details';
+const GOOGLE_ONE_SETTINGS_URL = 'https://one.google.com/settings';
+const CLOUDFLARE_WORKERS_URL = 'https://dash.cloudflare.com/?to=/:account/workers-and-pages';
+
+function formatPolicyLabel(policy?: string | null): string {
+  switch (policy) {
+    case 'auto_lock':
+      return '超额自动拦截';
+    case 'manual_lock':
+      return '管理员手动冻结';
+    case 'warn_only':
+    default:
+      return '超额仅提醒';
+  }
+}
+
+function formatPoolLabel(pool: string): string {
+  if (pool === 'third_party' || pool === 'claude') return 'Claude';
+  if (pool === 'gemini') return 'Gemini';
+  return pool;
+}
+
+function formatAuditEventKind(kind: string): string {
+  switch (kind) {
+    case 'MEMBER_JOINED':
+      return '成员入组';
+    case 'MEMBER_UPDATED':
+      return '成员变更';
+    case 'WIPE_ATTEMPT':
+      return '数据异常回退';
+    case 'QUOTA_WARN':
+      return '份额预警';
+    case 'QUOTA_EXCEEDED':
+      return '份额超额';
+    case 'OFFLINE_WATCHDOG':
+      return '长期未同步';
+    case 'BLACKHOLE_DROP':
+      return '未统计消耗波动';
+    case 'SOLO_RATE_ANOMALY':
+      return '消耗比例异常';
+    case 'LOCK_BYPASSED':
+      return '拦截被绕过';
+    case 'RULES_UPDATED':
+      return '规则变更';
+    default:
+      return '系统记录';
+  }
+}
 
 interface FamilyPageProps {
   accounts: AccountView[];
@@ -96,6 +147,7 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
   const [loadingBoard, setLoadingBoard] = useState(false);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [subTab, setSubTab] = useState<'board' | 'manage' | 'audit'>('board');
+  const [showLocalOptions, setShowLocalOptions] = useState(false);
   const [previewJson, setPreviewJson] = useState<string | null>(null);
 
   // Create group form
@@ -506,8 +558,12 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
           <Activity size={15} style={{ color: accent }} />
           <span>{title}</span>
         </div>
-        <span className="pill" style={{ fontSize: 11 }}>
-          {weekly.witness_count || 0} 方见证 · 重置 {fmtResetCountdown(weekly.reset_at, board?.server_time)}
+        <span
+          className="pill"
+          style={{ fontSize: 11 }}
+          title="由同组且使用该软件的成员同步的官网余量共同校准"
+        >
+          {weekly.witness_count || 0} 人已同步校准 · 重置 {fmtResetCountdown(weekly.reset_at, board?.server_time)}
         </span>
       </div>
 
@@ -519,7 +575,7 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
           </div>
         </div>
         <div style={{ textAlign: 'right' }}>
-          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>5h 窗口 / 本周期上报等价</div>
+          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>5小时余量 / 本周折算费用</div>
           <div style={{ fontSize: 13, fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>
             {fiveHour.available && fiveHour.remaining_pct !== null ? `${fiveHour.remaining_pct.toFixed(0)}%` : '--'}
             {' · '}${(weekly.reported_usd || 0).toFixed(2)}
@@ -538,13 +594,16 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
       </div>
 
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 11.5, color: 'var(--text-secondary)', flexWrap: 'wrap', gap: 6 }}>
-        <span>已消耗 {weekly.consumed_pct.toFixed(1)}%（已归属 {(weekly.attributed_pct ?? 0).toFixed(1)}%）</span>
+        <span>已消耗 {weekly.consumed_pct.toFixed(1)}%（已核对归属 {(weekly.attributed_pct ?? 0).toFixed(1)}%）</span>
         {(weekly.unattributed_pct ?? 0) > 0 ? (
-          <span style={{ color: weekly.gap_warning ? 'var(--status-danger)' : 'var(--status-warn)', fontWeight: 600 }}>
-            未归属黑洞 {(weekly.unattributed_pct ?? 0).toFixed(1)}%
+          <span
+            style={{ color: weekly.gap_warning ? 'var(--status-danger)' : 'var(--status-warn)', fontWeight: 600 }}
+            title="共享池总下降百分比减去各成员客户端已上报之和的差额，可能来自未打开本软件的成员设备"
+          >
+            未统计消耗 {(weekly.unattributed_pct ?? 0).toFixed(1)}%
           </span>
         ) : (
-          <span style={{ color: 'var(--status-ok)' }}>账目守恒 · 无黑洞</span>
+          <span style={{ color: 'var(--status-ok)' }}>账目一致 · 无漏记</span>
         )}
       </div>
     </div>
@@ -581,15 +640,6 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            <button
-              type="button"
-              className="btn"
-              onClick={handleCopyAgentConfig}
-              title="复制给 WorkBuddy / Codex / Antigravity 自动配置 Webhook 与规则"
-            >
-              <Bot size={13} />
-              <span>一键复制Agent配置</span>
-            </button>
             {activeGroupId && !showOnboarding && (
               <>
                 <button
@@ -597,10 +647,10 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
                   className="btn"
                   disabled={busyCmd === 'preview'}
                   onClick={handleOpenReportPreview}
-                  title="查看即将上报的纯数值原始 JSON，核验绝无隐私泄露"
+                  title="查看即将上报的纯数值原始数据，核验绝不包含对话与账号隐私"
                 >
                   <Eye size={13} />
-                  <span>透明预览</span>
+                  <span>查看上报内容</span>
                 </button>
                 <button
                   type="button"
@@ -619,62 +669,69 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
               onClick={() => setShowOnboarding((v) => !v)}
             >
               <Plus size={13} />
-              <span>{showOnboarding && localState?.groups.length ? '返回看板' : '建组 / 加入'}</span>
+              <span>{showOnboarding && localState?.groups.length ? '返回用量总览' : '建组 / 加入'}</span>
             </button>
           </div>
         </div>
 
-        {/* Active Group Identity & Alignment Bar */}
+        {/* Active Group Identity & Official Google Shortcuts */}
         {activeProfile && !showOnboarding && (
           <div
             style={{
               display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: 8,
+              flexDirection: 'column',
+              gap: 10,
               paddingTop: 8,
               borderTop: '1px solid var(--border-subtle)',
               fontSize: 12,
               color: 'var(--text-secondary)',
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-              <span>
-                管理员：<strong>{activeProfile.manager_name || board?.group.manager_name || '管理员'}</strong>
-                {activeProfile.manager_email_masked ? ` (${activeProfile.manager_email_masked})` : ''}
-              </span>
-              <span>
-                本机锁定账号：<strong>{activeProfile.bound_email_masked || activeProfile.bound_email}</strong>
-              </span>
-              <span
-                className={`family-align-pill ${
-                  activeProfile.align_status === 'mismatch'
-                    ? 'warn'
-                    : activeProfile.align_status === 'aligned' || activeProfile.align_status === 'manager'
-                      ? 'aligned'
-                      : 'warn'
-                }`}
-              >
-                <ShieldCheck size={11} />
-                <span>{activeProfile.align_label || '待同步校验'}</span>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <span>
+                  管理员：<strong>{activeProfile.manager_name || board?.group.manager_name || '管理员'}</strong>
+                  {activeProfile.manager_email_masked ? ` (${activeProfile.manager_email_masked})` : ''}
+                </span>
+                <span>
+                  本机绑定账号：<strong>{activeProfile.bound_email_masked || activeProfile.bound_email}</strong>
+                </span>
+                <span
+                  className={`family-align-pill ${
+                    activeProfile.align_status === 'mismatch'
+                      ? 'warn'
+                      : activeProfile.align_status === 'aligned' || activeProfile.align_status === 'manager'
+                        ? 'aligned'
+                        : 'warn'
+                  }`}
+                >
+                  <ShieldCheck size={11} />
+                  <span>{activeProfile.align_label || '待同步校验'}</span>
+                </span>
+              </div>
+              <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                最近同步：{fmtAgo(activeProfile.last_sync_at)}（后台每 10 分钟自动对齐）
               </span>
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <span>最近同步：{fmtAgo(activeProfile.last_sync_at)}</span>
-              {board && (
-                <div className="usage-seg-group">
+
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+              {board ? (
+                <div className="usage-seg-group" role="tablist" aria-label="家庭组子页面切换">
                   <button
                     type="button"
+                    role="tab"
+                    aria-selected={subTab === 'board'}
                     className={`usage-seg-btn ${subTab === 'board' ? 'active' : ''}`}
                     onClick={() => setSubTab('board')}
                   >
-                    透明看板
+                    用量总览
                   </button>
                   {isManager && (
                     <>
                       <button
                         type="button"
+                        role="tab"
+                        aria-selected={subTab === 'manage'}
                         className={`usage-seg-btn ${subTab === 'manage' ? 'active' : ''}`}
                         onClick={() => setSubTab('manage')}
                       >
@@ -682,15 +739,32 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
                       </button>
                       <button
                         type="button"
+                        role="tab"
+                        aria-selected={subTab === 'audit'}
                         className={`usage-seg-btn ${subTab === 'audit' ? 'active' : ''}`}
                         onClick={() => setSubTab('audit')}
                       >
-                        防篡改审计
+                        异常排查
                       </button>
                     </>
                   )}
                 </div>
+              ) : (
+                <div />
               )}
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <ExternalLinkActions
+                  url={GOOGLE_FAMILY_DETAILS_URL}
+                  label={isManager ? '管理 Google 家庭成员' : '查看 / 接受 Google 家庭邀请'}
+                  onNotify={onNotify}
+                />
+                <ExternalLinkActions
+                  url={GOOGLE_ONE_SETTINGS_URL}
+                  label="Google One 共享设置"
+                  onNotify={onNotify}
+                />
+              </div>
             </div>
           </div>
         )}
@@ -730,30 +804,26 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
               <div className="sub-card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
                   <span style={{ fontSize: 12, fontWeight: 600 }}>Cloudflare Worker + D1 地址</span>
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
                     <button
                       type="button"
                       className="btn btn-primary"
-                      style={{ height: 26, fontSize: 11.5 }}
+                      style={{ height: 28, fontSize: 11.5 }}
                       disabled={deployingCf}
                       onClick={handleDeployCloudflare}
                     >
                       {deployingCf ? <Loader2 size={12} className="spin" /> : <Rocket size={12} />}
                       <span>{deployingCf ? '正在一键部署...' : '一键部署 Worker + D1'}</span>
                     </button>
+                    <ExternalLinkActions
+                      url={CLOUDFLARE_WORKERS_URL}
+                      label="Workers 控制台"
+                      onNotify={onNotify}
+                    />
                     <button
                       type="button"
                       className="btn"
-                      style={{ height: 26, fontSize: 11.5 }}
-                      onClick={() => api.openExternalUrl('https://dash.cloudflare.com/?to=/:account/workers-and-pages')}
-                    >
-                      <ExternalLink size={12} />
-                      <span>Workers 控制台</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn"
-                      style={{ height: 26, fontSize: 11.5 }}
+                      style={{ height: 28, fontSize: 11.5 }}
                       onClick={async () => {
                         await copyText('cd deploy/cloudflare-worker; .\\deploy.ps1');
                         onNotify('已复制 PowerShell 兼容部署命令（macOS/Linux 用 ./deploy.sh）');
@@ -761,6 +831,16 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
                     >
                       <Copy size={12} />
                       <span>复制脚本命令</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ height: 28, fontSize: 11.5 }}
+                      onClick={handleCopyAgentConfig}
+                      title="复制给 AI 编程助手自动完成部署与配置"
+                    >
+                      <Bot size={12} />
+                      <span>一键复制Agent配置</span>
                     </button>
                   </div>
                 </div>
@@ -826,9 +906,9 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
                 value={createPolicy}
                 onChange={(e) => setCreatePolicy(e.target.value as 'warn_only' | 'auto_lock' | 'manual_lock')}
               >
-                <option value="warn_only">策略：仅提醒（默认）</option>
-                <option value="auto_lock">策略：超额 0-Token 自动拦截</option>
-                <option value="manual_lock">策略：仅管理员手动锁定</option>
+                <option value="warn_only">策略：超额仅提醒（默认）</option>
+                <option value="auto_lock">策略：超额自动拦截</option>
+                <option value="manual_lock">策略：仅管理员手动冻结</option>
               </select>
             </div>
 
@@ -857,8 +937,24 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
               <span>我是成员 · 粘贴邀请码加入</span>
             </div>
             <p style={{ margin: 0, fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.55 }}>
-              无需 Cloudflare 账号，也无需手打邮箱。粘贴管理员发来的 <code>GHFAM1...</code> 一次性邀请码，GravityHub 将自动比对管理员共享池并为你匹配对应家庭组账号。
+              无需 Cloudflare 账号，也无需手打邮箱。先在 Google 家庭组确认加入，再粘贴管理员发来的 <code>GHFAM1...</code> 一次性邀请码即可自动绑定对应账号。
             </p>
+
+            <div className="sub-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+              <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>官方入组快捷入口（均支持复制链接）：</span>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <ExternalLinkActions
+                  url={GOOGLE_FAMILY_DETAILS_URL}
+                  label="接受 Google 家庭邀请"
+                  onNotify={onNotify}
+                />
+                <ExternalLinkActions
+                  url={GOOGLE_ONE_SETTINGS_URL}
+                  label="查看共享状态"
+                  onNotify={onNotify}
+                />
+              </div>
+            </div>
 
             <textarea
               className="input"
@@ -929,8 +1025,10 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <Lock size={15} style={{ color: 'var(--status-danger)' }} />
                 <span>
-                  <strong>本机家庭组账号当前处于 0-Token 保护拦截态：</strong>
-                  {board.my_lock_state.reason || `锁定池：${board.my_lock_state.locked_pools.join(', ')}`}（切换到未锁定模型池或个人私人账号立即自动放行）
+                  <strong>本机家庭组账号已触发超额自动拦截：</strong>
+                  {board.my_lock_state.reason ||
+                    `已暂停池：${board.my_lock_state.locked_pools.map(formatPoolLabel).join('、')}`}
+                  （切换到未达上限的模型池或个人账号可立即继续使用）
                 </span>
               </div>
             </div>
@@ -942,13 +1040,13 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <AlertTriangle size={15} style={{ color: 'var(--status-warn)' }} />
                 <span>
-                  检测到未归属「黑洞消耗」：Gemini 缺口 {board.pools.gemini_7d.unattributed_pct ?? 0}%、Claude 缺口 {board.pools.claude_7d.unattributed_pct ?? 0}%（可能有成员未开启客户端或在未安装设备上运行）
+                  检测到未统计消耗（可能有成员未开软件或在其它设备使用）：Gemini 缺口 {board.pools.gemini_7d.unattributed_pct ?? 0}%、Claude 缺口 {board.pools.claude_7d.unattributed_pct ?? 0}%
                 </span>
               </div>
               {isManager && (
                 <button type="button" className="btn" onClick={() => setSubTab('audit')}>
                   <ShieldAlert size={13} />
-                  <span>查看黑洞交集排查</span>
+                  <span>查看异常排查</span>
                 </button>
               )}
             </div>
@@ -968,7 +1066,7 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
                 <span>成员本周期消耗与份额进度 ({board.members.length}/6 席位)</span>
               </div>
               <span className="section-subtitle">
-                策略：{board.group.rules.policy_mode} · 预警线：{board.group.rules.warn_pct}% · 仅汇总纯数值，绝不上传对话内容
+                策略：{formatPolicyLabel(board.group.rules.policy_mode)} · 预警线：{board.group.rules.warn_pct}% · 仅上传数值统计，绝不读取对话内容
               </span>
             </div>
 
@@ -994,7 +1092,7 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
                           {m.locked_pools.length > 0 && (
                             <span className="family-align-pill locked">
                               <Lock size={10} />
-                              <span>已锁 {m.locked_pools.join('/')}</span>
+                              <span>已拦截 {m.locked_pools.map(formatPoolLabel).join('/')}</span>
                             </span>
                           )}
                         </div>
@@ -1142,6 +1240,23 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
               <UserPlus size={15} />
               <span>开席位并生成一次性邀请码</span>
             </div>
+            <div className="sub-card" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                第 1 步先在 Google 添加家庭成员，第 2 步下方生成邀请码发给对方：
+              </div>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <ExternalLinkActions
+                  url={GOOGLE_FAMILY_DETAILS_URL}
+                  label="管理 Google 家庭成员"
+                  onNotify={onNotify}
+                />
+                <ExternalLinkActions
+                  url={GOOGLE_ONE_SETTINGS_URL}
+                  label="Google One 共享设置"
+                  onNotify={onNotify}
+                />
+              </div>
+            </div>
             <div className="grid-2" style={{ gap: 8 }}>
               <input
                 className="input"
@@ -1207,21 +1322,42 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
             </button>
 
             {generatedInvite && (
-              <div className="sub-card" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div className="sub-card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
                   <span style={{ fontSize: 11.5, fontWeight: 600 }}>最新生成的一次性邀请码（用完即废）</span>
-                  <button
-                    type="button"
-                    className="btn"
-                    style={{ height: 24, fontSize: 11 }}
-                    onClick={async () => {
-                      await copyText(generatedInvite);
-                      onNotify('已复制邀请码');
-                    }}
-                  >
-                    <Copy size={11} />
-                    <span>复制</span>
-                  </button>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ height: 26, fontSize: 11 }}
+                      onClick={async () => {
+                        await copyText(generatedInvite);
+                        onNotify('已复制邀请码');
+                      }}
+                    >
+                      <Copy size={11} />
+                      <span>仅复制邀请码</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      style={{ height: 26, fontSize: 11 }}
+                      onClick={async () => {
+                        const guide = [
+                          `【GravityHub 家庭组加入指引】`,
+                          `1. 先点此链接确认接受 Google 家庭组邀请：${GOOGLE_FAMILY_DETAILS_URL}`,
+                          `2. 如需确认共享已生效，可查看：${GOOGLE_ONE_SETTINGS_URL}`,
+                          `3. 打开 GravityHub 客户端 -> 家庭组 -> 「我是成员 · 粘贴邀请码加入」，粘贴下方邀请码即可：`,
+                          generatedInvite,
+                        ].join('\n');
+                        await copyText(guide);
+                        onNotify('已复制完整入组指引（含 Google 家庭链接 + 邀请码），可直接转发给成员');
+                      }}
+                    >
+                      <Copy size={11} />
+                      <span>复制完整入组指引</span>
+                    </button>
+                  </div>
                 </div>
                 <div className="family-code-box">{generatedInvite}</div>
               </div>
@@ -1244,9 +1380,9 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
               <label style={{ fontSize: 12, display: 'flex', flexDirection: 'column', gap: 4 }}>
                 <span>超额执行策略</span>
                 <select className="select" value={rulePolicy} onChange={(e) => setRulePolicy(e.target.value)}>
-                  <option value="warn_only">仅提醒（warn_only）</option>
-                  <option value="auto_lock">超额 0-Token 拦截（auto_lock）</option>
-                  <option value="manual_lock">仅手动冻结（manual_lock）</option>
+                  <option value="warn_only">超额仅提醒（默认）</option>
+                  <option value="auto_lock">超额自动拦截（超额前阻止调用）</option>
+                  <option value="manual_lock">仅管理员手动冻结</option>
                 </select>
               </label>
               <label style={{ fontSize: 12, display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -1257,7 +1393,7 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
 
             <div className="grid-2" style={{ gap: 8 }}>
               <label style={{ fontSize: 12, display: 'flex', flexDirection: 'column', gap: 4 }}>
-                <span>黑洞掉额快照阈值 (%)</span>
+                <span>未统计消耗快照触发阈值 (%)</span>
                 <input className="input" type="number" value={ruleBhPct} onChange={(e) => setRuleBhPct(e.target.value)} />
               </label>
               <label style={{ fontSize: 12, display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -1313,28 +1449,26 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
           <div className="section-header" style={{ marginBottom: 0 }}>
             <div className="section-title">
               <ShieldAlert size={16} style={{ color: 'var(--status-warn)' }} />
-              <span>防篡改审计 · 黑洞交集与单人换算率排查</span>
+              <span>异常排查 · 未统计消耗与比例校准</span>
             </div>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
               <button type="button" className="btn btn-primary" onClick={handleCopyAuditEvidence}>
                 <Copy size={13} />
                 <span>一键复制对账证据</span>
               </button>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => api.openExternalUrl('https://families.google.com/families')}
-              >
-                <ExternalLink size={13} />
-                <span>打开 Google 家庭组管理页</span>
-              </button>
+              <ExternalLinkActions
+                url={GOOGLE_FAMILY_DETAILS_URL}
+                label="管理 Google 家庭成员"
+                compact={false}
+                onNotify={onNotify}
+              />
             </div>
           </div>
 
           <div className="family-hero-grid">
             <div className="sub-card">
               <div style={{ fontWeight: 600, fontSize: 12.5, marginBottom: 8 }}>
-                黑洞掉额多时段交集排查（近 14 天）
+                未统计消耗时段关联排查（近 14 天）
               </div>
               {board.audit?.blackhole_suspects?.length ? (
                 <div className="table-scroll-wrap">
@@ -1362,13 +1496,13 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
                   </table>
                 </div>
               ) : (
-                <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>暂无未归属黑洞掉额记录，全组账目清晰。</div>
+                <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>暂无未统计消耗波动，全组账目清晰。</div>
               )}
             </div>
 
             <div className="sub-card">
               <div style={{ fontWeight: 600, fontSize: 12.5, marginBottom: 8 }}>
-                单人活跃窗口换算率校准（抓少报 / 未装机分流）
+                单人消耗比例异常检测（排查漏记 / 换端分流）
               </div>
               {board.audit?.solo_rate_audit?.length ? (
                 <div className="table-scroll-wrap">
@@ -1396,13 +1530,13 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
                   </table>
                 </div>
               ) : (
-                <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>等待积累 2 次以上单人干净窗口样本后自动校准。</div>
+                <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>等待积累 2 次以上单人独立窗口样本后自动校准。</div>
               )}
             </div>
           </div>
 
           <div className="sub-card">
-            <div style={{ fontWeight: 600, fontSize: 12.5, marginBottom: 8 }}>近期审计事件日志</div>
+            <div style={{ fontWeight: 600, fontSize: 12.5, marginBottom: 8 }}>近期状态与异常记录</div>
             {board.audit?.recent_events?.length ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 {board.audit.recent_events.slice(0, 12).map((ev) => (
@@ -1413,7 +1547,7 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
                           ev.severity === 'high' ? 'locked' : ev.severity === 'warn' ? 'warn' : 'aligned'
                         }`}
                       >
-                        {ev.kind}
+                        {formatAuditEventKind(ev.kind)}
                       </span>
                       <span style={{ fontSize: 12, overflowWrap: 'anywhere' }}>{ev.summary}</span>
                     </div>
@@ -1424,87 +1558,157 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
                 ))}
               </div>
             ) : (
-              <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>暂无审计日志。</div>
+              <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>暂无异常记录。</div>
             )}
           </div>
         </div>
       )}
 
-      {/* Local Resilience & Crash Watchdog Card */}
+      {/* Collapsible Advanced & Local Resilience Options Card */}
       {localState && (
         <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <div className="section-title">
-            <HardDrive size={15} />
-            <span>本机防崩溃守护、0-Token 拦截与零云端选项</span>
-          </div>
-          <div className="grid-3" style={{ gap: 10 }}>
-            <div className="sub-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-              <div>
-                <div style={{ fontSize: 12.5, fontWeight: 600 }}>系统级无窗保活守护</div>
-                <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
-                  客户端崩溃或误关后自动静默拉起 `--headless` 恢复记账与心跳
-                </div>
-              </div>
-              <button
-                type="button"
-                className={`toggle-switch ${localState.watchdog_enabled ? 'on' : ''}`}
-                disabled={busyCmd === 'local-opt'}
-                onClick={() => handleToggleLocalOption({ watchdog_enabled: !localState.watchdog_enabled })}
-                aria-label="切换无窗保活守护"
-              />
-            </div>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: 10,
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => setShowLocalOptions((v) => !v)}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 8,
+                background: 'transparent',
+                border: 'none',
+                padding: 0,
+                cursor: 'pointer',
+                color: 'var(--text-primary)',
+                fontSize: 13.5,
+                fontWeight: 600,
+              }}
+            >
+              {showLocalOptions ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+              <HardDrive size={15} />
+              <span>高级与本机选项</span>
+            </button>
 
-            <div className="sub-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-              <div>
-                <div style={{ fontSize: 12.5, fontWeight: 600 }}>原生客户端 0-Token Hook</div>
-                <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
-                  配合 `auto_lock` 在调用前拦截超额池（私人号自动放行）
-                </div>
-              </div>
-              <button
-                type="button"
-                className={`toggle-switch ${localState.native_hook_enabled ? 'on' : ''}`}
-                disabled={busyCmd === 'local-opt'}
-                onClick={() => handleToggleLocalOption({ native_hook_enabled: !localState.native_hook_enabled })}
-                aria-label="切换原生拦截 Hook"
-              />
-            </div>
-
-            <div className="sub-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-              <div>
-                <div style={{ fontSize: 12.5, fontWeight: 600 }}>本机内嵌家庭组服务端</div>
-                <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
-                  零云账号模式 · 对外地址 {localState.lan_embedded_url}
-                </div>
-              </div>
-              <button
-                type="button"
-                className={`toggle-switch ${localState.local_server_enabled ? 'on' : ''}`}
-                disabled={busyCmd === 'local-opt'}
-                onClick={() => handleToggleLocalOption({ local_server_enabled: !localState.local_server_enabled })}
-                aria-label="切换本机内嵌服务端"
-              />
-            </div>
-          </div>
-
-          {activeProfile && !showOnboarding && (
-            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 11.5, color: 'var(--text-muted)' }}>
+              <span>后台保活：{localState.watchdog_enabled ? '已开启' : '未开启'}</span>
+              <span>·</span>
+              <span>超额拦截：{localState.native_hook_enabled ? '已开启' : '未开启'}</span>
+              <span>·</span>
+              <span>本机直连：{localState.local_server_enabled ? '已开启' : '未开启'}</span>
               <button
                 type="button"
                 className="btn"
-                style={{ fontSize: 11.5, color: 'var(--status-danger)' }}
-                onClick={async () => {
-                  await api.removeFamilyGroupLocal(activeProfile.group_id);
-                  setBoard(null);
-                  onNotify(`已从本机移除家庭组「${activeProfile.group_name}」配置`);
-                  await loadLocal();
-                  await onRefreshDashboard();
-                }}
+                style={{ height: 26, fontSize: 11.5 }}
+                onClick={() => setShowLocalOptions((v) => !v)}
               >
-                <Trash2 size={12} />
-                <span>移除当前家庭组本机配置</span>
+                {showLocalOptions ? '收起' : '展开设置'}
               </button>
             </div>
+          </div>
+
+          {showLocalOptions && (
+            <>
+              <div className="grid-3" style={{ gap: 10 }}>
+                <div className="sub-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                  <div>
+                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>后台自动保活</div>
+                    <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                      软件意外关闭或退出后，在后台静默恢复记账与状态同步
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className={`toggle-switch ${localState.watchdog_enabled ? 'on' : ''}`}
+                    disabled={busyCmd === 'local-opt'}
+                    onClick={() => handleToggleLocalOption({ watchdog_enabled: !localState.watchdog_enabled })}
+                    aria-label="切换后台自动保活"
+                  />
+                </div>
+
+                <div className="sub-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                  <div>
+                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>超额自动拦截保护</div>
+                    <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                      配合「超额自动拦截」策略，在超额前阻止继续调用（个人账号不受影响）
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className={`toggle-switch ${localState.native_hook_enabled ? 'on' : ''}`}
+                    disabled={busyCmd === 'local-opt'}
+                    onClick={() => handleToggleLocalOption({ native_hook_enabled: !localState.native_hook_enabled })}
+                    aria-label="切换超额自动拦截保护"
+                  />
+                </div>
+
+                <div className="sub-card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                    <div>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>本机直连服务端（免 Cloudflare）</div>
+                      <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                        {localState.local_server_enabled
+                          ? '已开启，可把下方局域网 / 组网地址复制给同组成员直连记账'
+                          : '不想部署 Cloudflare 时可开启，让成员直接连接你这台电脑记账'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className={`toggle-switch ${localState.local_server_enabled ? 'on' : ''}`}
+                      disabled={busyCmd === 'local-opt'}
+                      onClick={() => handleToggleLocalOption({ local_server_enabled: !localState.local_server_enabled })}
+                      aria-label="切换本机直连服务端"
+                    />
+                  </div>
+                  {localState.local_server_enabled && (
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                      <code style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                        {localState.lan_embedded_url}
+                      </code>
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ height: 24, fontSize: 11 }}
+                        onClick={async () => {
+                          await copyText(localState.lan_embedded_url);
+                          onNotify(`已复制本机直连地址：${localState.lan_embedded_url}`);
+                        }}
+                      >
+                        <Copy size={11} />
+                        <span>复制地址</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {activeProfile && !showOnboarding && (
+                <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ fontSize: 11.5, color: 'var(--status-danger)' }}
+                    onClick={async () => {
+                      await api.removeFamilyGroupLocal(activeProfile.group_id);
+                      setBoard(null);
+                      onNotify(`已从本机移除家庭组「${activeProfile.group_name}」配置`);
+                      await loadLocal();
+                      await onRefreshDashboard();
+                    }}
+                  >
+                    <Trash2 size={12} />
+                    <span>移除当前家庭组本机配置</span>
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
       )}
@@ -1533,7 +1737,7 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
             <div className="section-header" style={{ marginBottom: 0 }}>
               <div className="section-title">
                 <Eye size={15} />
-                <span>透明上报数据预览（仅纯数值 · 零隐私内容）</span>
+                <span>查看上报内容（仅数值统计 · 绝无隐私泄漏）</span>
               </div>
               <button type="button" className="btn" onClick={() => setPreviewJson(null)}>
                 关闭

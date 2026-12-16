@@ -125,12 +125,81 @@ pub struct FamilyLockStateFile {
     pub locks: HashMap<String, AccountFamilyLock>, // keyed by email_hash
 }
 
+type BucketWatermark = (u64, u64, u64, u64, i64);
+
 static LOCK_CACHE: Lazy<RwLock<FamilyLockStateFile>> =
     Lazy::new(|| RwLock::new(load_lock_state_from_disk()));
 static BOARD_CACHE: Lazy<RwLock<HashMap<String, Value>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
 static BADGE_CACHE: Lazy<RwLock<HashMap<String, AccountFamilyBadge>>> =
     Lazy::new(|| RwLock::new(rebuild_badges_from_config(&load_family_config())));
+static LAST_REPORTED_BUCKETS: Lazy<
+    RwLock<HashMap<String, (i64, HashMap<(i64, String), BucketWatermark>)>>,
+> = Lazy::new(|| RwLock::new(HashMap::new()));
+
+fn bucket_watermark(b: &FamilyHourlyBucketRow) -> BucketWatermark {
+    (
+        b.requests,
+        b.input_tokens,
+        b.output_tokens,
+        b.cache_read_tokens,
+        (b.cost_usd.max(0.0) * 1_000_000.0).round() as i64,
+    )
+}
+
+fn filter_incremental_buckets_against_cache(
+    cache: &HashMap<String, (i64, HashMap<(i64, String), BucketWatermark>)>,
+    group_id: &str,
+    now: i64,
+    incremental: bool,
+    buckets: Vec<FamilyHourlyBucketRow>,
+) -> (Vec<FamilyHourlyBucketRow>, bool) {
+    if !incremental {
+        return (buckets, true);
+    }
+    let Some((last_full_ts, map)) = cache.get(group_id) else {
+        return (buckets, true);
+    };
+    if now - *last_full_ts >= 6 * 3600 {
+        return (buckets, true);
+    }
+    let dirty = buckets
+        .into_iter()
+        .filter(|b| {
+            let wm = bucket_watermark(b);
+            match map.get(&(b.hour_ts, b.model.clone())) {
+                None => true,
+                Some(prev) => {
+                    wm.0 > prev.0
+                        || wm.1 > prev.1
+                        || wm.2 > prev.2
+                        || wm.3 > prev.3
+                        || wm.4 > prev.4
+                }
+            }
+        })
+        .collect();
+    (dirty, false)
+}
+
+fn record_reported_buckets_in_cache(
+    cache: &mut HashMap<String, (i64, HashMap<(i64, String), BucketWatermark>)>,
+    group_id: &str,
+    now: i64,
+    is_full: bool,
+    sent_rows: &[(i64, String, BucketWatermark)],
+) {
+    let entry = cache
+        .entry(group_id.to_string())
+        .or_insert_with(|| (now, HashMap::new()));
+    if is_full {
+        entry.0 = now;
+        entry.1.clear();
+    }
+    for (hts, model, wm) in sent_rows {
+        entry.1.insert((*hts, model.clone()), *wm);
+    }
+}
 
 pub fn hash_email_sha256(email: &str) -> String {
     let norm = email.trim().to_lowercase();
@@ -549,6 +618,16 @@ pub async fn build_report_payload(
     cfg: &FamilyConfigFile,
     profile: &FamilyGroupProfile,
 ) -> Result<Value, String> {
+    let (payload, _, _) = build_report_payload_inner(state, cfg, profile, false).await?;
+    Ok(payload)
+}
+
+async fn build_report_payload_inner(
+    state: &Arc<SharedState>,
+    cfg: &FamilyConfigFile,
+    profile: &FamilyGroupProfile,
+    incremental: bool,
+) -> Result<(Value, bool, Vec<(i64, String, BucketWatermark)>), String> {
     let now = Utc::now().timestamp();
     // Respect joined_at time wall (never leak pre-join personal history) & cap scan window at 14 days
     let since_ts = if profile.joined_at > 0 {
@@ -557,11 +636,22 @@ pub async fn build_report_payload(
         now - 7 * 86400
     };
     let bound_email = profile.bound_email.clone();
-    let buckets: Vec<FamilyHourlyBucketRow> = tokio::task::spawn_blocking(move || {
+    let all_buckets: Vec<FamilyHourlyBucketRow> = tokio::task::spawn_blocking(move || {
         usage_tracker::query_account_hourly_buckets_since(&bound_email, since_ts)
     })
     .await
     .map_err(|e| format!("聚合小时桶失败: {e}"))??;
+
+    let (buckets, is_full) = {
+        let guard = LAST_REPORTED_BUCKETS
+            .read()
+            .map_err(|_| "读取家庭组增量缓存失败".to_string())?;
+        filter_incremental_buckets_against_cache(&guard, &profile.group_id, now, incremental, all_buckets)
+    };
+    let sent_marks: Vec<(i64, String, BucketWatermark)> = buckets
+        .iter()
+        .map(|b| (b.hour_ts, b.model.clone(), bucket_watermark(b)))
+        .collect();
 
     let (acc_opt, running_emails) = {
         let v = state.vault.lock().await;
@@ -590,17 +680,21 @@ pub async fn build_report_payload(
         .map(extract_witnesses_for_account)
         .unwrap_or_default();
 
-    Ok(json!({
-        "device_id": cfg.device_id,
-        "device_name": cfg.device_name,
-        "platform": format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
-        "app_version": env!("CARGO_PKG_VERSION"),
-        "active_state": active_state,
-        "email_hash": profile.bound_email_hash,
-        "email_masked": profile.bound_email_masked,
-        "buckets": buckets,
-        "witnesses": witnesses,
-    }))
+    Ok((
+        json!({
+            "device_id": cfg.device_id,
+            "device_name": cfg.device_name,
+            "platform": format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
+            "app_version": env!("CARGO_PKG_VERSION"),
+            "active_state": active_state,
+            "email_hash": profile.bound_email_hash,
+            "email_masked": profile.bound_email_masked,
+            "buckets": buckets,
+            "witnesses": witnesses,
+        }),
+        is_full,
+        sent_marks,
+    ))
 }
 
 /* ==================== HTTP Operations Against Cloudflare or Embedded Server ==================== */
@@ -916,7 +1010,8 @@ pub async fn sync_group_now(state: &Arc<SharedState>, group_id: &str) -> Result<
         .ok_or_else(|| "未找到该家庭组配置".to_string())?;
     let profile = cfg.groups[idx].clone();
 
-    let payload = build_report_payload(state, &cfg, &profile).await?;
+    let (payload, is_full, sent_marks) =
+        build_report_payload_inner(state, &cfg, &profile, true).await?;
     let report_res = post_family_json(
         &profile.endpoint,
         "/v1/family/report",
@@ -927,8 +1022,11 @@ pub async fn sync_group_now(state: &Arc<SharedState>, group_id: &str) -> Result<
     .await;
 
     let now = Utc::now().timestamp();
-    match report_res {
+    let inline_board: Option<Value> = match report_res {
         Ok(rep) => {
+            if let Ok(mut w) = LAST_REPORTED_BUCKETS.write() {
+                record_reported_buckets_in_cache(&mut w, &profile.group_id, now, is_full, &sent_marks);
+            }
             if let Some(al) = rep.get("alignment") {
                 if let Some(st) = al.get("status").and_then(|v| v.as_str()) {
                     cfg.groups[idx].align_status = st.to_string();
@@ -971,15 +1069,19 @@ pub async fn sync_group_now(state: &Arc<SharedState>, group_id: &str) -> Result<
             cfg.groups[idx].last_sync_at = Some(now);
             cfg.groups[idx].last_error = None;
             let _ = save_family_config(&cfg);
+            rep.get("board").filter(|v| v.is_object()).cloned()
         }
         Err(err) => {
             cfg.groups[idx].last_error = Some(err.clone());
             let _ = save_family_config(&cfg);
             return Err(err);
         }
-    }
+    };
 
-    let board = get_family_json(&profile.endpoint, "/v1/family/board", &profile.member_token).await?;
+    let board = match inline_board {
+        Some(b) => b,
+        None => get_family_json(&profile.endpoint, "/v1/family/board", &profile.member_token).await?,
+    };
     if let Some(g_name) = board.pointer("/group/name").and_then(|v| v.as_str()) {
         if !g_name.is_empty() && cfg.groups[idx].group_name != g_name {
             cfg.groups[idx].group_name = g_name.to_string();
@@ -1483,7 +1585,7 @@ pub async fn deploy_family_cloudflare_worker(
 
         // 3. Write wrangler.local.toml
         let cfg = format!(
-            "name = \"{w_name}\"\nmain = \"worker.js\"\ncompatibility_date = \"2025-01-01\"\n\n[[d1_databases]]\nbinding = \"FAMILY_DB\"\ndatabase_name = \"{d_name}\"\ndatabase_id = \"{db_id}\"\nmigrations_dir = \"migrations\"\n\n[triggers]\ncrons = [\"*/10 * * * *\"]\n"
+            "name = \"{w_name}\"\nmain = \"worker.js\"\ncompatibility_date = \"2025-01-01\"\n\n[[d1_databases]]\nbinding = \"FAMILY_DB\"\ndatabase_name = \"{d_name}\"\ndatabase_id = \"{db_id}\"\nmigrations_dir = \"migrations\"\n\n[triggers]\ncrons = [\"*/30 * * * *\"]\n"
         );
         std::fs::write(work_dir.join("wrangler.local.toml"), cfg)
             .map_err(|e| format!("写入 wrangler.local.toml 失败: {e}"))?;
@@ -1742,10 +1844,60 @@ mod tests {
             Some("abcdef01-2345-6789-abcd-ef0123456789")
         );
 
-        let deploy_out = "Deployed gravityhub-hub triggers\n  https://gravityhub-hub.example-user.workers.dev\n  schedule: */10 * * * *\n";
+        let deploy_out = "Deployed gravityhub-hub triggers\n  https://gravityhub-hub.example-user.workers.dev\n  schedule: */30 * * * *\n";
         assert_eq!(
             parse_worker_url_from_deploy_output(deploy_out).as_deref(),
             Some("https://gravityhub-hub.example-user.workers.dev")
         );
+    }
+
+    #[test]
+    fn test_incremental_bucket_filtering_and_6h_full_fallback() {
+        let mut cache = HashMap::new();
+        let row = |hour_ts: i64, model: &str, reqs: u64, cost: f64| FamilyHourlyBucketRow {
+            hour_ts,
+            model: model.to_string(),
+            pool: "gemini".to_string(),
+            requests: reqs,
+            input_tokens: reqs * 1000,
+            output_tokens: reqs * 200,
+            cache_read_tokens: 0,
+            cost_usd: cost,
+        };
+
+        // 1. First report -> full sync
+        let r1 = vec![row(1000, "gemini-4-neon", 3, 0.12), row(2000, "gemini-4-neon", 1, 0.04)];
+        let (dirty1, full1) = filter_incremental_buckets_against_cache(&cache, "fam_a", 10_000, true, r1);
+        assert!(full1);
+        assert_eq!(dirty1.len(), 2);
+        let marks1: Vec<_> = dirty1
+            .iter()
+            .map(|b| (b.hour_ts, b.model.clone(), bucket_watermark(b)))
+            .collect();
+        record_reported_buckets_in_cache(&mut cache, "fam_a", 10_000, full1, &marks1);
+
+        // 2. Unchanged rows within 6h -> skipped (0 dirty buckets)
+        let r2 = vec![row(1000, "gemini-4-neon", 3, 0.12), row(2000, "gemini-4-neon", 1, 0.04)];
+        let (dirty2, full2) = filter_incremental_buckets_against_cache(&cache, "fam_a", 10_600, true, r2);
+        assert!(!full2);
+        assert!(dirty2.is_empty());
+
+        // 3. One row grew + new hour -> only changed/new sent
+        let r3 = vec![
+            row(1000, "gemini-4-neon", 3, 0.12),
+            row(2000, "gemini-4-neon", 2, 0.08),
+            row(3000, "claude-sonnet-4-5", 1, 0.05),
+        ];
+        let (dirty3, full3) = filter_incremental_buckets_against_cache(&cache, "fam_a", 11_200, true, r3);
+        assert!(!full3);
+        assert_eq!(dirty3.len(), 2);
+        assert_eq!(dirty3[0].hour_ts, 2000);
+        assert_eq!(dirty3[1].hour_ts, 3000);
+
+        // 4. After 6 hours -> full reconciliation fallback
+        let r4 = vec![row(1000, "gemini-4-neon", 3, 0.12)];
+        let (dirty4, full4) = filter_incremental_buckets_against_cache(&cache, "fam_a", 10_000 + 6 * 3600, true, r4);
+        assert!(full4);
+        assert_eq!(dirty4.len(), 1);
     }
 }
