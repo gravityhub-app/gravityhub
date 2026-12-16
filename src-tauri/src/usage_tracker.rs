@@ -831,7 +831,100 @@ pub(crate) fn init_usage_schema(conn: &Connection) -> Result<(), String> {
 
     let _ = normalize_historical_days_if_needed(conn);
 
+    let dedup_v3: Option<String> = conn
+        .query_row(
+            "SELECT value FROM usage_meta WHERE key = 'usage_fork_dedup_v3'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    if dedup_v3.as_deref() != Some("1") {
+        let removed = dedup_cross_session_fork_events_in_conn(conn);
+        let _ = conn.execute(
+            "INSERT INTO usage_meta (key, value) VALUES ('usage_fork_dedup_v3', '1')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        );
+        if removed > 0 {
+            bump_usage_cache_version();
+        }
+    }
+
     Ok(())
+}
+
+/// Remove historical or synced cross-session fork duplicates that share identical
+/// `(ts, model, tok_in, tok_cache_read, tok_out)` and `:step_index` suffix across distinct sessions.
+/// Prefers retaining rows with a real account email, then lexicographically smallest `event_key`.
+pub(crate) fn dedup_cross_session_fork_events_in_conn(conn: &Connection) -> usize {
+    let mut groups: Vec<(i64, String, i64, i64, i64, String)> = Vec::new();
+    {
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT ts, model, tok_in, tok_cache_read, tok_out,
+                    substr(event_key, instr(event_key, ':')) AS step_sfx
+             FROM usage_events
+             WHERE source = 'antigravity'
+               AND ts > 0
+               AND (tok_in + tok_out) > 0
+               AND instr(event_key, ':') > 0
+             GROUP BY ts, model, tok_in, tok_cache_read, tok_out, step_sfx
+             HAVING COUNT(DISTINCT session_id) > 1",
+        ) else {
+            return 0;
+        };
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        }) {
+            for g in rows.flatten() {
+                groups.push(g);
+            }
+        };
+    }
+    if groups.is_empty() {
+        return 0;
+    }
+
+    let mut keys_to_delete: Vec<String> = Vec::new();
+    if let Ok(mut row_stmt) = conn.prepare(
+        "SELECT event_key, session_id
+         FROM usage_events
+         WHERE source = 'antigravity'
+           AND ts = ?1 AND model = ?2 AND tok_in = ?3 AND tok_cache_read = ?4 AND tok_out = ?5
+           AND substr(event_key, instr(event_key, ':')) = ?6
+         ORDER BY CASE WHEN instr(account, '@') > 0 THEN 0 ELSE 1 END ASC, event_key ASC",
+    ) {
+        for (ts, model, tin, tcr, tout, sfx) in groups {
+            if let Ok(rows) = row_stmt.query_map(params![ts, model, tin, tcr, tout, sfx], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                let mut seen_winner = false;
+                for (ek, _sid) in rows.flatten() {
+                    if !seen_winner {
+                        seen_winner = true;
+                    } else {
+                        keys_to_delete.push(ek);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut deleted = 0usize;
+    if let Ok(mut del_stmt) = conn.prepare_cached("DELETE FROM usage_events WHERE event_key = ?1") {
+        for ek in keys_to_delete {
+            if let Ok(n) = del_stmt.execute(params![ek]) {
+                deleted += n;
+            }
+        }
+    }
+    deleted
 }
 
 /// Normalize every historical `usage_events.day` to match the local calendar date of `ts`.
@@ -2601,6 +2694,9 @@ pub(crate) fn merge_usage_sync_bundle_in_conn(
     }
 
     tx.commit().map_err(|e| format!("提交用量合并事务失败: {e}"))?;
+
+    let deduped = dedup_cross_session_fork_events_in_conn(conn);
+    changed += deduped;
 
     let total: usize = conn
         .query_row("SELECT COUNT(*) FROM usage_events", [], |r| r.get::<_, i64>(0))
@@ -4649,5 +4745,44 @@ mod tests {
         assert_eq!(dbs.len(), expected_dirs.len());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_cross_session_fork_fingerprint_dedup() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_usage_schema(&conn).unwrap();
+
+        // Insert a cross-session fork duplicate (different session_id, same ts/model/tokens/:step_idx)
+        // One has no real email, one has real email -> must keep real email row and drop orphan fork
+        conn.execute(
+            "INSERT INTO usage_events (event_key, ts, day, account, model, session_id, tok_in, tok_cache_read, tok_out, tok_thinking, cost_usd, source)
+             VALUES ('aaa-orphan:42', 1797005726, '2026-12-16', '未记录账号（历史会话）', 'Gemini 4 Neon (High)', 'aaa-orphan', 3723, 27896, 285, 100, 0.02, 'antigravity')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO usage_events (event_key, ts, day, account, model, session_id, tok_in, tok_cache_read, tok_out, tok_thinking, cost_usd, source)
+             VALUES ('zzz-fork:42', 1797005726, '2026-12-16', 'alex@example.com', 'Gemini 4 Neon (High)', 'zzz-fork', 3723, 27896, 285, 100, 0.02, 'antigravity')",
+            [],
+        ).unwrap();
+        // Same tokens/ts but DIFFERENT step suffix (:43) -> must NOT be deleted
+        conn.execute(
+            "INSERT INTO usage_events (event_key, ts, day, account, model, session_id, tok_in, tok_cache_read, tok_out, tok_thinking, cost_usd, source)
+             VALUES ('other-step:43', 1797005726, '2026-12-16', 'alex@example.com', 'Gemini 4 Neon (High)', 'other-step', 3723, 27896, 285, 100, 0.02, 'antigravity')",
+            [],
+        ).unwrap();
+
+        let removed = dedup_cross_session_fork_events_in_conn(&conn);
+        assert_eq!(removed, 1);
+
+        let keys: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT event_key FROM usage_events ORDER BY event_key ASC")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .flatten()
+                .collect()
+        };
+        assert_eq!(keys, vec!["other-step:43".to_string(), "zzz-fork:42".to_string()]);
     }
 }

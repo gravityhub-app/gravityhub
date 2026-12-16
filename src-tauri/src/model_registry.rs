@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::RwLock;
 
-const PRICE_TABLE_VERSION: u32 = 2;
+const PRICE_TABLE_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PriceRule {
@@ -64,6 +64,12 @@ pub(crate) fn default_price_rules() -> Vec<PriceRule> {
         rule("3-pro", 2.00, 12.00, 0.20, 0.0, "Google Gemini 3 Pro"),
         rule("2.5-pro", 1.25, 10.00, 0.125, 0.0, "Google Gemini 2.5 Pro"),
         rule("2.5 pro", 1.25, 10.00, 0.125, 0.0, "Google Gemini 2.5 Pro"),
+        rule("gemini-3-flash-preview", 0.50, 3.00, 0.05, 0.0, "Google Gemini 3 Flash Preview"),
+        rule("gemini 3 flash preview", 0.50, 3.00, 0.05, 0.0, "Google Gemini 3 Flash Preview"),
+        rule("gemini-3.1-flash-lite", 0.25, 1.50, 0.025, 0.0, "Google Gemini 3.1 Flash Lite"),
+        rule("gemini 3.1 flash lite", 0.25, 1.50, 0.025, 0.0, "Google Gemini 3.1 Flash Lite"),
+        rule("2.5-flash-lite", 0.10, 0.40, 0.01, 0.0, "Google Gemini 2.5 Flash Lite"),
+        rule("2.5 flash lite", 0.10, 0.40, 0.01, 0.0, "Google Gemini 2.5 Flash Lite"),
         rule("2.5-flash", 0.30, 2.50, 0.03, 0.0, "Google Gemini 2.5 Flash"),
         rule("2.5 flash", 0.30, 2.50, 0.03, 0.0, "Google Gemini 2.5 Flash"),
         rule("flash", 0.30, 2.50, 0.03, 0.0, "Google Gemini Flash"),
@@ -290,6 +296,9 @@ mod tests {
         assert_eq!(lookup_rate_in_rules(&rules, "gemini-3.1-pro-preview"), Some((2.00, 12.00, 0.20, 0.0)));
         assert_eq!(lookup_rate_in_rules(&rules, "gemini-3-pro"), Some((2.00, 12.00, 0.20, 0.0)));
         assert_eq!(lookup_rate_in_rules(&rules, "gemini-2.5-pro"), Some((1.25, 10.00, 0.125, 0.0)));
+        assert_eq!(lookup_rate_in_rules(&rules, "gemini-3-flash-preview"), Some((0.50, 3.00, 0.05, 0.0)));
+        assert_eq!(lookup_rate_in_rules(&rules, "gemini-3.1-flash-lite"), Some((0.25, 1.50, 0.025, 0.0)));
+        assert_eq!(lookup_rate_in_rules(&rules, "gemini-2.5-flash-lite"), Some((0.10, 0.40, 0.01, 0.0)));
         assert_eq!(lookup_rate_in_rules(&rules, "gemini-2.5-flash"), Some((0.30, 2.50, 0.03, 0.0)));
         assert_eq!(lookup_rate_in_rules(&rules, "Gemini Flash"), Some((0.30, 2.50, 0.03, 0.0)));
 
@@ -330,7 +339,7 @@ mod tests {
 
         let upgraded: PriceTableFile =
             serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(upgraded.version, 2);
+        assert_eq!(upgraded.version, PRICE_TABLE_VERSION);
 
         // AgentUsage tuple format parsing with 5th item cw_rate
         let payload = serde_json::json!({

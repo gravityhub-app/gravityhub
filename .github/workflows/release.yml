@@ -48,7 +48,15 @@ jobs:
           TAG="${INPUT_TAG:-$REF_NAME}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           if ! gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release create "$TAG" -R "${{ github.repository }}" --title "GravityHub $TAG" --generate-notes
+            {
+              echo '### Quick Install ghub CLI (SHA-256 Verified)'
+              echo '- macOS (Universal): `curl -fsSL https://raw.githubusercontent.com/gravityhub-app/gravityhub/main/scripts/install-ghub.sh | sh`'
+              echo '- Windows (PowerShell): `irm https://raw.githubusercontent.com/gravityhub-app/gravityhub/main/scripts/install-ghub.ps1 | iex`'
+              echo ''
+              echo '> macOS First-Launch Note: Open-source builds use ad-hoc signing (`xattr -cr /Applications/GravityHub.app` clears Gatekeeper quarantine after browser download).'
+            } > /tmp/release_notes_extra.md
+            NOTES_TEXT=$(cat /tmp/release_notes_extra.md)
+            gh release create "$TAG" -R "${{ github.repository }}" --title "GravityHub $TAG" --generate-notes --notes "$NOTES_TEXT"
           fi
 
   build-windows:

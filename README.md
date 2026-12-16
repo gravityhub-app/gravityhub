@@ -128,13 +128,30 @@ Deep dive into internals, cryptographic boundaries, and protobuf decoding in [do
 
 ## Self-Hosting & Quick Start
 
-### Option A: Prebuilt Releases (Verified with SLSA Provenance)
-Download Windows NSIS installers (`.exe`) and macOS Universal bundles (`.dmg` / `.app.tar.gz`) from [GitHub Releases](https://github.com/gravityhub-app/gravityhub/releases), then verify checksums and build provenance:
+### Option A: Prebuilt Releases & One-Line `ghub` CLI Install (Verified with SLSA Provenance)
+
+**One-line `ghub` CLI install (auto-verifies `SHA256SUMS.txt`):**
+```bash
+# macOS (Universal arm64/x86_64) — add GHUB_INSTALL_SKILL=1 to also install the Agent Skill
+curl -fsSL https://raw.githubusercontent.com/gravityhub-app/gravityhub/main/scripts/install-ghub.sh | sh
+```
+```powershell
+# Windows (PowerShell 5.1 / 7+) — add $env:GHUB_INSTALL_SKILL='1'; before | iex for the Agent Skill
+irm https://raw.githubusercontent.com/gravityhub-app/gravityhub/main/scripts/install-ghub.ps1 | iex
+```
+
+**Desktop installers:** Download Windows NSIS installers (`.exe`) and macOS Universal bundles (`.dmg` / `.app.tar.gz`) from [GitHub Releases](https://github.com/gravityhub-app/gravityhub/releases), then verify checksums and build provenance:
 
 ```bash
 sha256sum -c SHA256SUMS.txt
 gh attestation verify <artifact-file> --repo gravityhub-app/gravityhub
 ```
+
+> [!NOTE]
+> **macOS First-Launch Tip (Open-Source Ad-Hoc Signed Build)**: Because public open-source releases do not embed a paid Apple Developer notarization certificate yet, macOS Gatekeeper may show `"damaged or cannot be verified"` on first launch after browser download. Clear the quarantine flag once:
+> ```bash
+> xattr -cr /Applications/GravityHub.app
+> ```
 
 ### Option B: Desktop + CLI (`ghub`) Build from Source
 ```bash

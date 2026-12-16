@@ -21,9 +21,10 @@ description: >-
 
 1. **Preferred**: Use the native console binary `ghub` with `--json` for machine-readable structured output.
    - Override daemon URL if needed via `--url http://127.0.0.1:3428` or `GRAVITYHUB_URL`.
-   - Binary locations:
-     - Windows default install: `ghub.exe` in your install directory (or in `PATH`)
-     - macOS / Linux / Cargo source build: `ghub` in `PATH` or `cargo run --manifest-path cli/Cargo.toml -- ...`
+   - Binary locations & one-line installers (if missing):
+     - Windows one-line install: `irm https://raw.githubusercontent.com/gravityhub-app/gravityhub/main/scripts/install-ghub.ps1 | iex` (default install dir `%LOCALAPPDATA%\GravityHub\bin\ghub.exe` or desktop install directory)
+     - macOS one-line install: `curl -fsSL https://raw.githubusercontent.com/gravityhub-app/gravityhub/main/scripts/install-ghub.sh | sh`
+     - Cargo source fallback: `cargo run --manifest-path cli/Cargo.toml -- ...`
 2. **Fallback**: If `ghub` is not in `PATH`, call the local loopback HTTP bridge directly (`http://127.0.0.1:3428/api/...`). On Windows PowerShell 5.1, always use `curl.exe` (never bare `curl` / `Invoke-WebRequest` without `-UseBasicParsing`).
 
 ---

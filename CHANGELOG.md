@@ -2,6 +2,14 @@
 
 All notable changes to GravityHub will be documented in this file.
 
+## [0.3.2] - 2026-12-16
+
+### Added & Improved
+- **One-Line `ghub` CLI Installers (`scripts/install-ghub.sh` & `scripts/install-ghub.ps1`)**: Automated SHA-256 checksum verification against `SHA256SUMS.txt`, automatic macOS Gatekeeper quarantine removal, Windows `User PATH` registration, and optional `GHUB_INSTALL_SKILL=1` Agent Skill installation.
+- **Exact Lightweight Model Pricing (`cc-switch` Parity v3)**: Added exact input/output/cache-read pricing for `gemini-3-flash-preview`, `gemini-3.1-flash-lite`, and `gemini-2.5-flash-lite` in `model_registry.rs`.
+- **Cross-Session Fork Fingerprint Dedup**: Added `dedup_cross_session_fork_events_in_conn` during DB init and cross-device sync merges to eliminate historical forked-session duplicates while prioritizing attributed accounts.
+- **Documentation & Release Notes**: Added macOS first-launch `xattr -cr /Applications/GravityHub.app` Gatekeeper instructions.
+
 ## [0.3.1] - 2026-12-16
 
 ### Changed & Optimized

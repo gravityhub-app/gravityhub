@@ -128,13 +128,30 @@ flowchart LR
 
 ## 自托管与快速开始
 
-### 方式一：下载预编译 Release（含 SLSA 构建溯源校验）
-从 [GitHub Releases](https://github.com/gravityhub-app/gravityhub/releases) 下载 Windows NSIS 安装包（`.exe`）或 macOS Universal 压缩包（`.dmg` / `.app.tar.gz`），并验证哈希与构建溯源：
+### 方式一：下载预编译 Release 与一行命令安装 `ghub` CLI（含 SLSA 构建溯源）
+
+**一行命令安装原生 `ghub` CLI（自动核验 `SHA256SUMS.txt`）：**
+```bash
+# macOS (Universal arm64/x86_64) — 追加 env GHUB_INSTALL_SKILL=1 可顺手安装 Agent Skill
+curl -fsSL https://raw.githubusercontent.com/gravityhub-app/gravityhub/main/scripts/install-ghub.sh | sh
+```
+```powershell
+# Windows (PowerShell 5.1 / 7+) — 前置 $env:GHUB_INSTALL_SKILL='1'; 可顺手安装 Agent Skill
+irm https://raw.githubusercontent.com/gravityhub-app/gravityhub/main/scripts/install-ghub.ps1 | iex
+```
+
+**桌面端安装包：** 从 [GitHub Releases](https://github.com/gravityhub-app/gravityhub/releases) 下载 Windows NSIS 安装包（`.exe`）或 macOS Universal 压缩包（`.dmg` / `.app.tar.gz`），并验证哈希与构建溯源：
 
 ```bash
 sha256sum -c SHA256SUMS.txt
 gh attestation verify <安装包文件名> --repo gravityhub-app/gravityhub
 ```
+
+> [!NOTE]
+> **macOS 首次打开提示（开源未公证签名）**：公开仓库构建采用开源 ad-hoc 签名（无商业 Apple 开发者公证），通过浏览器下载 `.dmg` 后 macOS Gatekeeper 会打上隔离属性导致弹窗提示“已损坏或无法验证”。拖入应用程序后执行一次以下命令即可正常打开：
+> ```bash
+> xattr -cr /Applications/GravityHub.app
+> ```
 
 ### 方式二：本地从源码构建桌面端与 `ghub` CLI
 ```bash

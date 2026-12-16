@@ -46,8 +46,11 @@ cargo build --manifest-path cli/Cargo.toml --release --locked
 ```
 
 ### Installing the `ghub` CLI & Official Agent Skill
-- Download `ghub-windows-x86_64.exe` (rename to `ghub.exe`) or `ghub-macos-universal.tar.gz` from [GitHub Releases](https://github.com/gravityhub-app/gravityhub/releases) and place it on your `PATH`.
-- Copy [`skills/gravityhub/SKILL.md`](../skills/gravityhub/SKILL.md) into `~/.gemini/config/skills/gravityhub/` or `~/.agents/skills/gravityhub/` so local coding agents automatically invoke `ghub --json` safely.
+- **macOS (one-line SHA-256 verified install)**: `curl -fsSL https://raw.githubusercontent.com/gravityhub-app/gravityhub/main/scripts/install-ghub.sh | sh`
+- **Windows PowerShell (one-line SHA-256 verified install)**: `irm https://raw.githubusercontent.com/gravityhub-app/gravityhub/main/scripts/install-ghub.ps1 | iex`
+- **Desktop macOS quarantine tip**: If Gatekeeper flags the unsigned `.app` after downloading `.dmg` in a browser, run `xattr -cr /Applications/GravityHub.app` once.
+- Or download `ghub-windows-x86_64.exe` / `ghub-macos-universal.tar.gz` manually from [GitHub Releases](https://github.com/gravityhub-app/gravityhub/releases).
+- Copy [`skills/gravityhub/SKILL.md`](../skills/gravityhub/SKILL.md) into `~/.gemini/config/skills/gravityhub/` or `~/.agents/skills/gravityhub/` (or pass `GHUB_INSTALL_SKILL=1` to the install script).
 
 > [!NOTE]
 > `tauri::generate_context!()` expects `dist/` to exist when running `cargo check` or `cargo test` directly. Always run `npm run build` at least once before running Rust test commands.
