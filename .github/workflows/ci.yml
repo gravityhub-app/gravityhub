@@ -147,5 +147,7 @@ jobs:
         with:
           workspaces: 'src-tauri'
 
-      - name: Run Rust unit tests (Zero-Proxy)
-        run: cargo test --manifest-path src-tauri/Cargo.toml --lib --locked
+      - name: Run Rust unit tests (Zero-Proxy & CLI)
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml --lib --locked
+          cargo test --manifest-path src-tauri/Cargo.toml --bin ghub --locked

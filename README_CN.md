@@ -89,6 +89,10 @@
 - **防删改单调账本与多端通知**：每个重置周期采用 `MAX()` 高水位锁账，支持黑洞掉额交集归因与钉钉、飞书、企业微信、Telegram、Discord Webhook 自动提醒。
 - **端到端加密同步（`GHS1`）**：客户端先加密为 `GHS1` 信封再经局域网直连或自托管 Cloudflare KV 同步，跨 Windows / macOS 合并账本不断档。
 
+### 5. 原生命令行工具（`ghub` CLI）与官方 Agent Skill
+- **零代理伴侣 CLI（`ghub`）**：在任意终端或自动化脚本中实时查询配额矩阵、运行窗口槽位、重置周期 Token 与费用核算（`ghub usage --cycle --json`）、家庭组看板与 `ghub doctor` 一键体检，全接口支持 `--json` 输出与自动脱敏保护。
+- **Agent-Ready 官方技能（`skills/gravityhub/SKILL.md`）**：开箱即用的标准 Skill 规范（内建只读优先、危险操作二次确认、严禁回显密钥护栏），可一键装入 Antigravity、Claude Code、Codex 或 Cursor。
+
 ---
 
 ## 系统架构
@@ -132,7 +136,7 @@ sha256sum -c SHA256SUMS.txt
 gh attestation verify <安装包文件名> --repo gravityhub-app/gravityhub
 ```
 
-### 方式二：本地从源码构建
+### 方式二：本地从源码构建桌面端与 `ghub` CLI
 ```bash
 git clone https://github.com/gravityhub-app/gravityhub.git
 cd gravityhub
@@ -140,10 +144,21 @@ npm install
 npm run typecheck
 npm run build
 cargo test --manifest-path src-tauri/Cargo.toml --lib --locked
+cargo test --manifest-path src-tauri/Cargo.toml --bin ghub --locked
 npm run tauri build
+cargo build --manifest-path src-tauri/Cargo.toml --release --bin ghub --locked
 ```
 
-### 方式三：部署家庭组治理（Cloudflare Workers + D1 或内置 SQLite）
+### 方式三：使用 `ghub` CLI 与安装 Agent Skill
+```bash
+ghub doctor --json
+ghub quota --json
+ghub usage --cycle --json
+ghub family board --json
+```
+将 [`skills/gravityhub/SKILL.md`](skills/gravityhub/SKILL.md) 拷贝到您的 AI 编程助手技能目录（如 `~/.gemini/config/skills/gravityhub/` 或 `~/.agents/skills/gravityhub/`），即可直接用自然语言查询配额、费用或安全调度窗口。
+
+### 方式四：部署家庭组治理（Cloudflare Workers + D1 或内置 SQLite）
 完整指南请参阅 [docs/SELF_HOSTING.md](docs/SELF_HOSTING.md) 与 [`deploy/cloudflare-worker/README.md`](deploy/cloudflare-worker/README.md)：
 
 ```powershell

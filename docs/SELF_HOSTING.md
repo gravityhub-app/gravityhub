@@ -36,12 +36,18 @@ npm install
 npm run typecheck
 npm run build
 
-# 2. Run Rust unit tests (Zero-Proxy clean-room suite)
+# 2. Run Rust unit tests (Zero-Proxy clean-room suite & native CLI)
 cargo test --manifest-path src-tauri/Cargo.toml --lib --locked
+cargo test --manifest-path src-tauri/Cargo.toml --bin ghub --locked
 
-# 3. Package native desktop installer (NSIS / DMG / AppImage / DEB)
+# 3. Package native desktop installer (NSIS / DMG / AppImage / DEB) & standalone ghub CLI
 npm run tauri build
+cargo build --manifest-path src-tauri/Cargo.toml --release --bin ghub --locked
 ```
+
+### Installing the `ghub` CLI & Official Agent Skill
+- Download `ghub-windows-x86_64.exe` (rename to `ghub.exe`) or `ghub-macos-universal.tar.gz` from [GitHub Releases](https://github.com/gravityhub-app/gravityhub/releases) and place it on your `PATH`.
+- Copy [`skills/gravityhub/SKILL.md`](../skills/gravityhub/SKILL.md) into `~/.gemini/config/skills/gravityhub/` or `~/.agents/skills/gravityhub/` so local coding agents automatically invoke `ghub --json` safely.
 
 > [!NOTE]
 > `tauri::generate_context!()` expects `dist/` to exist when running `cargo check` or `cargo test` directly. Always run `npm run build` at least once before running Rust test commands.

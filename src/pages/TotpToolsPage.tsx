@@ -409,7 +409,7 @@ export function TotpToolsPage() {
           }}
         >
           {/* Left: Secret / otpauth input */}
-          <div style={{ flex: '1 1 320px', display: 'flex', flexDirection: 'column', gap: 5 }}>
+          <div style={{ flex: '1 1 320px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 5 }}>
             <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
               <KeyRound
                 size={14}
@@ -476,7 +476,8 @@ export function TotpToolsPage() {
           <div
             className="sub-card"
             style={{
-              flex: '0 1 auto',
+              flex: '0 0 auto',
+              maxWidth: '100%',
               padding: '6px 12px',
               display: 'flex',
               alignItems: 'center',

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -148,6 +148,16 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
     }
   }, [createManagerEmail, healthyAccounts]);
 
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
+  const onRefreshDashboardRef = useRef(onRefreshDashboard);
+  onRefreshDashboardRef.current = onRefreshDashboard;
+  const subTabRef = useRef(subTab);
+  subTabRef.current = subTab;
+  const syncingBoardRef = useRef(false);
+  const didInitialBootRef = useRef(false);
+  const hydratedRulesGroupRef = useRef<string>('');
+
   const loadLocal = useCallback(async () => {
     const st = await api.getFamilyState();
     setLocalState(st);
@@ -162,13 +172,19 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
   }, []);
 
   const syncActiveBoard = useCallback(
-    async (gid: string, silent = false) => {
-      if (!gid) return;
+    async (gid: string, silent = false, forceHydrateRules = false) => {
+      if (!gid || syncingBoardRef.current) return;
+      syncingBoardRef.current = true;
       setLoadingBoard(true);
       try {
         const b = await api.syncFamilyGroup(gid);
         setBoard(b);
-        if (b?.group?.rules) {
+        const shouldHydrateRules =
+          forceHydrateRules ||
+          hydratedRulesGroupRef.current !== gid ||
+          subTabRef.current !== 'manage';
+        if (b?.group?.rules && shouldHydrateRules) {
+          hydratedRulesGroupRef.current = gid;
           setRulePolicy(b.group.rules.policy_mode || 'warn_only');
           setRuleWarnPct(String(b.group.rules.warn_pct ?? 80));
           setRuleBhPct(String(b.group.rules.blackhole_drop_pct ?? 5));
@@ -178,22 +194,25 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
           setRuleWebhook(b.group.rules.webhook_url || '');
         }
         await loadLocal();
-        await onRefreshDashboard();
-        if (!silent) onNotify('家庭组数据与共享池水位已同步');
+        await onRefreshDashboardRef.current();
+        if (!silent) onNotifyRef.current('家庭组数据与共享池水位已同步');
       } catch (err) {
-        if (!silent) onNotify(`同步家庭组失败: ${String(err)}`);
+        if (!silent) onNotifyRef.current(`同步家庭组失败: ${String(err)}`);
       } finally {
+        syncingBoardRef.current = false;
         setLoadingBoard(false);
       }
     },
-    [loadLocal, onNotify, onRefreshDashboard],
+    [loadLocal],
   );
 
   useEffect(() => {
+    if (didInitialBootRef.current) return;
+    didInitialBootRef.current = true;
     loadLocal().then((st) => {
       const firstId = st.groups[0]?.group_id;
       if (firstId) {
-        syncActiveBoard(firstId, true);
+        syncActiveBoard(firstId, true, true);
       }
     });
   }, [loadLocal, syncActiveBoard]);

@@ -89,6 +89,10 @@ Managing multiple legitimate Antigravity accounts across desktop windows, CLI se
 - **Tamper-Resistant Monotonic Accounting**: Uses `MAX()` high-water marks per reset cycle, intersection tracking across shared quotas, and automated Webhook alerts for DingTalk, Feishu/Lark, WeCom, Telegram, and Discord.
 - **E2EE Personal Sync (`GHS1`)**: Client-side encrypted state bundles (`GHS1` envelope) keep multi-device accounts and `usage.db` history synchronized across Windows and macOS via LAN or self-hosted Cloudflare KV.
 
+### 5. Native CLI (`ghub`) & Official Agent Skill
+- **Zero-Proxy Companion CLI (`ghub`)**: Inspect live quota pools, running slots, reset-cycle token accounting (`ghub usage --cycle --json`), family ledgers, and run diagnostics (`ghub doctor`) straight from any terminal or automation script.
+- **Agent-Ready Skill (`skills/gravityhub/SKILL.md`)**: Ready-to-install skill manifest with built-in read-only/confirmation guardrails so coding agents (Antigravity, Claude Code, Codex, Cursor) can inspect usage and orchestrate workspaces safely.
+
 ---
 
 ## Architecture
@@ -132,7 +136,7 @@ sha256sum -c SHA256SUMS.txt
 gh attestation verify <artifact-file> --repo gravityhub-app/gravityhub
 ```
 
-### Option B: Desktop Build from Source
+### Option B: Desktop + CLI (`ghub`) Build from Source
 ```bash
 git clone https://github.com/gravityhub-app/gravityhub.git
 cd gravityhub
@@ -140,10 +144,21 @@ npm install
 npm run typecheck
 npm run build
 cargo test --manifest-path src-tauri/Cargo.toml --lib --locked
+cargo test --manifest-path src-tauri/Cargo.toml --bin ghub --locked
 npm run tauri build
+cargo build --manifest-path src-tauri/Cargo.toml --release --bin ghub --locked
 ```
 
-### Option C: Self-Hosted Family Governance (Cloudflare Workers + D1 or Built-in SQLite)
+### Option C: Using `ghub` CLI & Agent Skill
+```bash
+ghub doctor --json
+ghub quota --json
+ghub usage --cycle --json
+ghub family board --json
+```
+Copy [`skills/gravityhub/SKILL.md`](skills/gravityhub/SKILL.md) into your AI coding agent's skills directory (e.g. `~/.gemini/config/skills/gravityhub/` or `~/.agents/skills/gravityhub/`).
+
+### Option D: Self-Hosted Family Governance (Cloudflare Workers + D1 or Built-in SQLite)
 See [docs/SELF_HOSTING.md](docs/SELF_HOSTING.md) and [`deploy/cloudflare-worker/README.md`](deploy/cloudflare-worker/README.md) for the full 30-second setup:
 
 ```powershell

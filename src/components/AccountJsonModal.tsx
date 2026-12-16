@@ -110,6 +110,7 @@ export function AccountJsonModal({ email, onClose, onNotify }: AccountJsonModalP
           width: 680,
           maxWidth: '94vw',
           maxHeight: '86vh',
+          overflowY: 'auto',
           display: 'flex',
           flexDirection: 'column',
           gap: 12,
@@ -216,9 +217,9 @@ export function AccountJsonModal({ email, onClose, onNotify }: AccountJsonModalP
         <textarea
           className="textarea"
           readOnly
-          rows={13}
+          rows={11}
           value={loading ? '正在生成 JSON...' : jsonText}
-          style={{ flex: 1, minHeight: 220 }}
+          style={{ flex: '1 1 auto', minHeight: 150 }}
         />
 
         {savedPath && (

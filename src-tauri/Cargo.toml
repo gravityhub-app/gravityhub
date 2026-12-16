@@ -1,9 +1,18 @@
 [package]
 name = "gravityhub"
-version = "0.2.1"
+version = "0.3.0"
 description = "GravityHub - Local-First, Zero-Proxy Workspace Orchestrator & Exact Token Accounting Hub"
 authors = ["GravityHub"]
 edition = "2021"
+default-run = "gravityhub"
+
+[[bin]]
+name = "gravityhub"
+path = "src/main.rs"
+
+[[bin]]
+name = "ghub"
+path = "src/bin/ghub.rs"
 
 [lib]
 name = "gravityhub_lib"

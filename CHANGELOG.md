@@ -2,6 +2,16 @@
 
 All notable changes to GravityHub will be documented in this file.
 
+## [0.3.0] - 2026-12-16
+
+### Added
+- **Native Zero-Proxy CLI (`ghub`)**: Added `src-tauri/src/bin/ghub.rs` with `--json` structured output, `status`, `accounts`, `quota`, `slots`, `switch`, `usage (--cycle | --day | --days)`, `requests`, `family [state|board|sync]`, `sync [info|run]`, `doctor`, and automatic refresh-token redaction.
+- **Official Agent Skill (`skills/gravityhub/SKILL.md`)**: Ready-to-install skill manifest with read-only defaults and explicit safety/confirmation guardrails for AI coding agents.
+- **Automated Responsive UI & Modal Hardening**: Verified zero overflow, zero button squashing, and zero modal clipping across 6 viewport tiers (`680x540` to `2560x1080`) in both light and dark themes.
+
+### Fixed
+- **FamilyPage Sync Flicker & TotpToolsPage Layout**: Eliminated infinite sync-loop flicker when unconfigured (`cecb8bc`), fixed 2FA quick-code sub-card collapse, and added scrollable low-height window support (`AccountJsonModal`) plus strict `flex-shrink: 0` protection on action buttons.
+
 ## [0.2.1] - 2026-12-15
 
 ### Added

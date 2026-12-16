@@ -104,6 +104,11 @@ export function App() {
     [showToast],
   );
 
+  const handleRefreshDashboardSilent = useCallback(
+    () => refreshDashboard(false),
+    [refreshDashboard],
+  );
+
   useEffect(() => {
     refreshDashboard(false);
     const timer = window.setInterval(() => refreshDashboard(false), 12000);
@@ -301,14 +306,14 @@ export function App() {
                 }
                 onUpdateSettings={handleUpdateSettings}
                 onNotify={showToast}
-                onRefreshDashboard={() => refreshDashboard(false)}
+                onRefreshDashboard={handleRefreshDashboardSilent}
               />
             )}
 {effectiveTab === 'family' && (
               <FamilyPage
                 accounts={snapshot.accounts}
                 onNotify={showToast}
-                onRefreshDashboard={() => refreshDashboard(false)}
+                onRefreshDashboard={handleRefreshDashboardSilent}
               />
             )}
             {effectiveTab === 'usage' && (
