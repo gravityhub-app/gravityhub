@@ -145,9 +145,11 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: 'src-tauri'
+          workspaces: |
+            src-tauri
+            cli
 
       - name: Run Rust unit tests (Zero-Proxy & CLI)
         run: |
           cargo test --manifest-path src-tauri/Cargo.toml --lib --locked
-          cargo test --manifest-path src-tauri/Cargo.toml --bin ghub --locked
+          cargo test --manifest-path cli/Cargo.toml --locked

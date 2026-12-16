@@ -38,11 +38,11 @@ npm run build
 
 # 2. Run Rust unit tests (Zero-Proxy clean-room suite & native CLI)
 cargo test --manifest-path src-tauri/Cargo.toml --lib --locked
-cargo test --manifest-path src-tauri/Cargo.toml --bin ghub --locked
+cargo test --manifest-path cli/Cargo.toml --locked
 
 # 3. Package native desktop installer (NSIS / DMG / AppImage / DEB) & standalone ghub CLI
 npm run tauri build
-cargo build --manifest-path src-tauri/Cargo.toml --release --bin ghub --locked
+cargo build --manifest-path cli/Cargo.toml --release --locked
 ```
 
 ### Installing the `ghub` CLI & Official Agent Skill

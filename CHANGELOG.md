@@ -5,7 +5,7 @@ All notable changes to GravityHub will be documented in this file.
 ## [0.3.0] - 2026-12-16
 
 ### Added
-- **Native Zero-Proxy CLI (`ghub`)**: Added `src-tauri/src/bin/ghub.rs` with `--json` structured output, `status`, `accounts`, `quota`, `slots`, `switch`, `usage (--cycle | --day | --days)`, `requests`, `family [state|board|sync]`, `sync [info|run]`, `doctor`, and automatic refresh-token redaction.
+- **Native Zero-Proxy CLI (`ghub`)**: Added standalone Rust crate `cli/` (`ghub` binary) with `--json` structured output, `status`, `accounts`, `quota`, `slots`, `switch`, `usage (--cycle | --day | --days)`, `requests`, `family [state|board|sync]`, `sync [info|run]`, `doctor`, and automatic refresh-token redaction.
 - **Official Agent Skill (`skills/gravityhub/SKILL.md`)**: Ready-to-install skill manifest with read-only defaults and explicit safety/confirmation guardrails for AI coding agents.
 - **Automated Responsive UI & Modal Hardening**: Verified zero overflow, zero button squashing, and zero modal clipping across 6 viewport tiers (`680x540` to `2560x1080`) in both light and dark themes.
 

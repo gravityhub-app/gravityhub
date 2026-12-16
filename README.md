@@ -144,9 +144,9 @@ npm install
 npm run typecheck
 npm run build
 cargo test --manifest-path src-tauri/Cargo.toml --lib --locked
-cargo test --manifest-path src-tauri/Cargo.toml --bin ghub --locked
+cargo test --manifest-path cli/Cargo.toml --locked
 npm run tauri build
-cargo build --manifest-path src-tauri/Cargo.toml --release --bin ghub --locked
+cargo build --manifest-path cli/Cargo.toml --release --locked
 ```
 
 ### Option C: Using `ghub` CLI & Agent Skill

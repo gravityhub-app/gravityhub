@@ -79,7 +79,9 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: 'src-tauri'
+          workspaces: |
+            src-tauri
+            cli
 
       - name: Build Tauri Windows bundle & ghub CLI
         shell: pwsh
@@ -87,14 +89,14 @@ jobs:
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
           $env:RUSTFLAGS = "--remap-path-prefix=${{ github.workspace }}=/src --remap-path-prefix=$($env:USERPROFILE)=/home/builder --remap-path-prefix=$cargoHome=/.cargo"
           npm run tauri build -- --bundles nsis
-          cargo build --manifest-path src-tauri/Cargo.toml --release --bin ghub --locked
+          cargo build --manifest-path cli/Cargo.toml --release --locked
 
       - name: Collect Windows artifacts & checksums
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
           Get-ChildItem -Path src-tauri/target/release/bundle/nsis -Filter "*.exe" | Copy-Item -Destination release-assets
-          Copy-Item -Path src-tauri/target/release/ghub.exe -Destination "release-assets/ghub-windows-x86_64.exe"
+          Copy-Item -Path cli/target/release/ghub.exe -Destination "release-assets/ghub-windows-x86_64.exe"
           $lines = @()
           Get-ChildItem -Path release-assets -File | ForEach-Object {
             $h = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -148,22 +150,24 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: 'src-tauri'
+          workspaces: |
+            src-tauri
+            cli
 
       - name: Build Tauri macOS universal bundle & ghub CLI
         run: |
           CARGO_DIR="${CARGO_HOME:-$HOME/.cargo}"
           export RUSTFLAGS="--remap-path-prefix=${{ github.workspace }}=/src --remap-path-prefix=$HOME=/home/builder --remap-path-prefix=$CARGO_DIR=/.cargo"
           npm run tauri build -- --target universal-apple-darwin --bundles dmg,app
-          cargo build --manifest-path src-tauri/Cargo.toml --release --target aarch64-apple-darwin --bin ghub --locked
-          cargo build --manifest-path src-tauri/Cargo.toml --release --target x86_64-apple-darwin --bin ghub --locked
+          cargo build --manifest-path cli/Cargo.toml --release --target aarch64-apple-darwin --locked
+          cargo build --manifest-path cli/Cargo.toml --release --target x86_64-apple-darwin --locked
 
       - name: Collect macOS artifacts & checksums
         run: |
           mkdir -p release-assets/cli-bin
           find src-tauri/target/universal-apple-darwin/release/bundle/dmg -name "*.dmg" -exec cp "{}" release-assets/ \;
           tar -czf release-assets/GravityHub-macos-universal.app.tar.gz -C src-tauri/target/universal-apple-darwin/release/bundle/macos GravityHub.app
-          lipo -create -output release-assets/cli-bin/ghub src-tauri/target/aarch64-apple-darwin/release/ghub src-tauri/target/x86_64-apple-darwin/release/ghub
+          lipo -create -output release-assets/cli-bin/ghub cli/target/aarch64-apple-darwin/release/ghub cli/target/x86_64-apple-darwin/release/ghub
           chmod +x release-assets/cli-bin/ghub
           tar -czf release-assets/ghub-macos-universal.tar.gz -C release-assets/cli-bin ghub
           rm -rf release-assets/cli-bin
