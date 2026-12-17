@@ -2,6 +2,13 @@
 
 All notable changes to GravityHub will be documented in this file.
 
+## [0.3.5] - 2026-12-17
+
+### Added & Improved
+- **Native Bilingual UI (`English` / `简体中文`) & Auto Locale Detection**: Added lossless bilingual switching backed by OS language auto-detection, live titlebar and tray quick-panel toggles, and Settings controls across all pages and modals.
+- **Official Brand Icon & Updated English Showcase**: Unified repository README branding around `public/icon.png` (removing the mismatched `public/logo.svg`), added 6 high-DPI English light/dark UI screenshots (`docs/images/*-en-*.png`), and updated `README.md` with bilingual documentation.
+- **macOS Release Runner Stability**: Switched the `build-macos` GitHub Actions job in `release.yml` to `macos-15-intel` while retaining universal `arm64`/`x86_64` bundle & `lipo` CLI builds.
+
 ## [0.3.4] - 2026-12-17
 
 ### Added & Improved

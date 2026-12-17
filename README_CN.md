@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="public/logo.svg" width="84" alt="GravityHub Logo" />
+<img src="public/icon.png" width="84" alt="GravityHub Logo" />
 
 # GravityHub
 

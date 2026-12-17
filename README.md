@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="public/logo.svg" width="84" alt="GravityHub Logo" />
+<img src="public/icon.png" width="84" alt="GravityHub Logo" />
 
 # GravityHub
 
@@ -34,34 +34,36 @@ Managing multiple legitimate Antigravity accounts across desktop windows, CLI se
   <tr>
     <td width="50%" align="center">
       <strong>Workspace Orchestrator (Light)</strong><br />
-      <img src="docs/images/workspace-light.png" alt="GravityHub Workspace Light Theme" />
+      <img src="docs/images/workspace-en-light.png" alt="GravityHub Workspace Light Theme" />
     </td>
     <td width="50%" align="center">
       <strong>Workspace Orchestrator (Dark)</strong><br />
-      <img src="docs/images/workspace-dark.png" alt="GravityHub Workspace Dark Theme" />
+      <img src="docs/images/workspace-en-dark.png" alt="GravityHub Workspace Dark Theme" />
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
       <strong>Reset-Cycle Token Accounting (Dark)</strong><br />
-      <img src="docs/images/usage-reset-dark.png" alt="GravityHub Reset-Cycle Usage Dark Theme" />
+      <img src="docs/images/usage-reset-en-dark.png" alt="GravityHub Reset-Cycle Usage Dark Theme" />
     </td>
     <td width="50%" align="center">
       <strong>7-Day Usage &amp; Model Breakdown (Light)</strong><br />
-      <img src="docs/images/usage-light.png" alt="GravityHub Usage 7-Day Light Theme" />
+      <img src="docs/images/usage-en-light.png" alt="GravityHub Usage 7-Day Light Theme" />
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
       <strong>Self-Hosted Family Governance (Dark)</strong><br />
-      <img src="docs/images/family-board-dark.png" alt="GravityHub Family Governance Dark Theme" />
+      <img src="docs/images/family-board-en-dark.png" alt="GravityHub Family Governance Dark Theme" />
     </td>
     <td width="50%" align="center">
       <strong>Zero-Proxy Settings &amp; E2EE Sync (Light)</strong><br />
-      <img src="docs/images/settings-oss-light.png" alt="GravityHub Settings Light Theme" />
+      <img src="docs/images/settings-oss-en-light.png" alt="GravityHub Settings Light Theme" />
     </td>
   </tr>
 </table>
+
+> **Native Bilingual UI (`English` / `简体中文`)**: Automatically follows your OS locale on first launch, with instant in-app switching across the titlebar, system tray popover, and Settings without interrupting running windows.
 
 ---
 

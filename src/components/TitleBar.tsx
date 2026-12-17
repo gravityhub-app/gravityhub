@@ -6,6 +6,7 @@ import {
   BarChart3,
   BookOpen,
   KeyRound,
+  Languages,
   Layers,
   ListTree,
   Loader2,
@@ -20,6 +21,7 @@ import {
 X,
 } from 'lucide-react';
 import { isTauriRuntime } from '../api';
+import { useI18n } from '../i18n';
 import type { NavTab, UpdateStatus } from '../types';
 
 interface TitleBarProps {
@@ -53,6 +55,7 @@ export function TitleBar({
   onOpenUpdate,
 }: TitleBarProps) {
   const [maximized, setMaximized] = useState(false);
+  const { locale, toggleLocale } = useI18n();
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -180,6 +183,19 @@ export function TitleBar({
             <div className="titlebar-hover-tip-sub">点击查看快速上手、安全架构原则与多窗说明</div>
           </div>
         </div>
+
+        <button
+          type="button"
+          className="win-btn"
+          data-no-i18n="true"
+          style={{ width: 'auto', padding: '0 8px', gap: 4, fontSize: 11.5, fontWeight: 600 }}
+          title={locale === 'en' ? 'Switch to Simplified Chinese' : '切换为 English 界面'}
+          aria-label={locale === 'en' ? 'Switch to Simplified Chinese' : 'Switch to English'}
+          onClick={toggleLocale}
+        >
+          <Languages size={13} />
+          <span>{locale === 'en' ? 'EN' : '中'}</span>
+        </button>
 
         <button
           type="button"

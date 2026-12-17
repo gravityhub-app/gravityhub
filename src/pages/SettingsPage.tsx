@@ -18,6 +18,7 @@ import {
   Globe,
   HardDrive,
   KeyRound,
+  Languages,
   Laptop,
   Link2,
   Loader2,
@@ -31,6 +32,7 @@ import {
   Timer,
 } from 'lucide-react';
 import { api } from '../api';
+import { useI18n } from '../i18n';
 import { AccountJsonModal } from '../components/AccountJsonModal';
 import { TierBadge } from '../components/TierBadge';
 import type {
@@ -504,6 +506,7 @@ export function SettingsPage({
 
         <div className="grid-2">
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <SettingsLocaleRow />
             <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
               <span>开机自动静默启动（无窗常驻系统托盘）</span>
               <button
@@ -1500,6 +1503,34 @@ export function SettingsPage({
           onNotify={(msg) => onAccountsImported(msg)}
         />
       )}
+    </div>
+  );
+}
+
+function SettingsLocaleRow() {
+  const { locale, setLocale } = useI18n();
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+        <Languages size={14} color="var(--accent-primary)" />
+        <span>界面语言</span>
+      </span>
+      <div className="usage-segmented" data-no-i18n="true">
+        <button
+          type="button"
+          className={`usage-seg-btn ${locale === 'zh' ? 'active' : ''}`}
+          onClick={() => setLocale('zh')}
+        >
+          {locale === 'en' ? 'Chinese' : '简体中文'}
+        </button>
+        <button
+          type="button"
+          className={`usage-seg-btn ${locale === 'en' ? 'active' : ''}`}
+          onClick={() => setLocale('en')}
+        >
+          English
+        </button>
+      </div>
     </div>
   );
 }

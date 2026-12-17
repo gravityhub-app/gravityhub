@@ -8,12 +8,14 @@ import {
   DollarSign,
   ExternalLink,
   KeyRound,
+  Languages,
   Loader2,
   Maximize2,
   Power,
   RefreshCw,
 } from 'lucide-react';
 import { api, isTauriRuntime } from '../api';
+import { useI18n } from '../i18n';
 import type { AccountView, DashboardSnapshot, NamedQuotaPool, QuotaSnapshot, UsageSummary } from '../types';
 import { computeModelCoverageBaseline, ModelCoverageBadge } from './ModelCoverageBadge';
 import { TierBadge } from './TierBadge';
@@ -292,6 +294,7 @@ export function TrayPopover() {
         </div>
 
         <div className="tray-header-actions">
+          <TrayLocaleToggle />
           <button
             type="button"
             className="tray-icon-btn"
@@ -547,5 +550,22 @@ export function TrayPopover() {
         </div>
       </footer>
     </div>
+  );
+}
+
+function TrayLocaleToggle() {
+  const { locale, toggleLocale } = useI18n();
+  return (
+    <button
+      type="button"
+      className="tray-icon-btn"
+      data-no-i18n="true"
+      title={locale === 'en' ? 'Switch to Simplified Chinese' : '切换为 English'}
+      onClick={toggleLocale}
+      style={{ width: 'auto', padding: '0 6px', fontSize: 11, fontWeight: 600, gap: 3 }}
+    >
+      <Languages size={12} />
+      <span>{locale === 'en' ? 'EN' : '中'}</span>
+    </button>
   );
 }

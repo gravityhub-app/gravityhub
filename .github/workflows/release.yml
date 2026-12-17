@@ -124,7 +124,7 @@ jobs:
     name: Build macOS (DMG & App)
     needs: [prepare-release]
     if: github.event_name == 'push' || inputs.build_macos
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 45
     env:
       VITE_ENABLE_GATEWAY: 'false'
