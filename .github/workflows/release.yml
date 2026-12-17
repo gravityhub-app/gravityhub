@@ -95,6 +95,16 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          $ver = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $gzPath = "release-assets/GravityHub-$ver-windows-x86_64.exe.gz"
+          $inS = [IO.File]::OpenRead("src-tauri/target/release/gravityhub.exe")
+          try {
+            $outS = [IO.File]::Create($gzPath)
+            try {
+              $gzS = New-Object System.IO.Compression.GZipStream($outS, [System.IO.Compression.CompressionLevel]::Optimal)
+              try { $inS.CopyTo($gzS) } finally { $gzS.Dispose() }
+            } finally { $outS.Dispose() }
+          } finally { $inS.Dispose() }
           Get-ChildItem -Path src-tauri/target/release/bundle/nsis -Filter "*.exe" | Copy-Item -Destination release-assets
           Copy-Item -Path cli/target/release/ghub.exe -Destination "release-assets/ghub-windows-x86_64.exe"
           $lines = @()
@@ -157,6 +167,8 @@ jobs:
       - name: Collect macOS artifacts & checksums
         run: |
           mkdir -p release-assets/cli-bin
+          VER=$(python3 -c "import json; print(json.load(open('src-tauri/tauri.conf.json'))['version'])")
+          gzip -9 -c src-tauri/target/universal-apple-darwin/release/bundle/macos/GravityHub.app/Contents/MacOS/gravityhub > "release-assets/GravityHub-${VER}-darwin-universal.bin.gz"
           find src-tauri/target/universal-apple-darwin/release/bundle/dmg -name "*.dmg" -exec cp "{}" release-assets/ \;
           tar -czf release-assets/GravityHub-macos-universal.app.tar.gz -C src-tauri/target/universal-apple-darwin/release/bundle/macos GravityHub.app
           lipo -create -output release-assets/cli-bin/ghub cli/target/aarch64-apple-darwin/release/ghub cli/target/x86_64-apple-darwin/release/ghub
@@ -188,7 +200,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Download release checksums & publish unified SHA256SUMS.txt
+      - name: Download release checksums & publish unified SHA256SUMS.txt & latest.json
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare-release.outputs.tag }}
@@ -199,3 +211,48 @@ jobs:
             cat sums/SHA256SUMS-*.txt | sort -u > sums/SHA256SUMS.txt
             gh release upload "$TAG" sums/SHA256SUMS.txt -R "${{ github.repository }}" --clobber
           fi
+          gh release view "$TAG" -R "${{ github.repository }}" --json assets,publishedAt,name > sums/release.json
+          python3 - <<'PYEOF'
+          import datetime, json, os, pathlib
+          sums = {}
+          sum_file = pathlib.Path("sums/SHA256SUMS.txt")
+          if sum_file.exists():
+              for line in sum_file.read_text(encoding="utf-8").splitlines():
+                  parts = line.strip().split()
+                  if len(parts) >= 2:
+                      sums[parts[-1]] = parts[0]
+          rel = json.loads(pathlib.Path("sums/release.json").read_text(encoding="utf-8"))
+          tag = os.environ["TAG"].lstrip("v")
+          assets = {a["name"]: a for a in rel.get("assets", [])}
+          def pick(suffix):
+              for name, meta in assets.items():
+                  if name.endswith(suffix) and name in sums:
+                      return {"url": meta["url"], "sha256": sums[name], "size": meta["size"]}
+              return None
+          platforms = {}
+          installers = {}
+          win_gz = pick("-windows-x86_64.exe.gz")
+          mac_gz = pick("-darwin-universal.bin.gz")
+          win_exe = pick("_x64-setup.exe")
+          mac_dmg = pick("_universal.dmg")
+          if win_gz:
+              platforms["windows-x86_64"] = {"kind": "binary_gz", **win_gz}
+          if mac_gz:
+              platforms["darwin-aarch64"] = {"kind": "binary_gz", **mac_gz}
+              platforms["darwin-x86_64"] = {"kind": "binary_gz", **mac_gz}
+          if win_exe:
+              installers["windows-x86_64"] = win_exe
+          if mac_dmg:
+              installers["darwin-aarch64"] = mac_dmg
+              installers["darwin-x86_64"] = mac_dmg
+          manifest = {
+              "version": tag,
+              "published_at": rel.get("publishedAt") or datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "title": rel.get("name") or f"GravityHub v{tag}",
+              "notes": [f"GravityHub v{tag} official cross-platform release"],
+              "platforms": platforms,
+              "installers": installers,
+          }
+          pathlib.Path("sums/latest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+          PYEOF
+          gh release upload "$TAG" sums/latest.json -R "${{ github.repository }}" --clobber

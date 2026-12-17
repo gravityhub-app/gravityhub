@@ -32,6 +32,25 @@ pub fn current_platform_key() -> String {
 pub fn builtin_changelog() -> Vec<ReleaseChangelogEntry> {
     vec![
         ReleaseChangelogEntry {
+            version: "0.3.5".to_string(),
+            published_at: "2026-12-17".to_string(),
+            title: "中英文双语实时切换、官方图标统一与家庭组防刷加固".to_string(),
+            notes: vec![
+                "新增原生中英文（简体中文 / English）双向实时切换与系统语言自动识别，支持标题栏、托盘面板及设置页一键切换".to_string(),
+                "统一官方图标与英文高分屏双主题展示，并默认接入 GitHub Releases 原生 latest.json 热更新支持".to_string(),
+                "加固家庭组服务端多级缓存与防并发单飞锁，彻底避免旧客户端高频刷新触发 D1 限额".to_string(),
+            ],
+        },
+        ReleaseChangelogEntry {
+            version: "0.3.4".to_string(),
+            published_at: "2026-12-17".to_string(),
+            title: "账号级标准 proxy_url Fail-Closed 隔离与按需复核".to_string(),
+            notes: vec![
+                "支持为单账号配置标准代理 URL（HTTP/HTTPS/SOCKS5/direct），严格 Fail-Closed 并透传至多开副窗与 agy CLI".to_string(),
+                "彻底移除后台及批量自动推理探针，常规巡检严格保持只读，仅在手动点击「复核」时触发单次检查".to_string(),
+            ],
+        },
+        ReleaseChangelogEntry {
             version: "0.2.1".to_string(),
             published_at: "2026-12-10".to_string(),
             title: "极简顶栏图标交互与新版 OAuth Scope 对齐".to_string(),
@@ -57,11 +76,22 @@ pub fn builtin_changelog() -> Vec<ReleaseChangelogEntry> {
             title: "多账号调度、云端加密同步与重置周期核算".to_string(),
             notes: vec![
                 "支持 Antigravity 2.0 官方主窗与多开副窗协同调度、实时配额核验与自动接续".to_string(),
-                "支持多设备端到端加密云同步、本地合规 API 网关与代理池管理".to_string(),
+                "支持多设备端到端加密同步与家庭组共享额度治理".to_string(),
                 "新增单日 24 小时用量视图、自然日校准与 7 天重置周期费用核算".to_string(),
             ],
         },
     ]
+}
+
+pub(crate) fn resolve_effective_manifest_url(configured: &str) -> String {
+    let trimmed = configured.trim();
+    if trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("disabled") {
+        return String::new();
+    }
+    if trimmed.is_empty() {
+        return crate::models::default_update_manifest_url();
+    }
+    trimmed.to_string()
 }
 
 pub fn initial_update_status(last_checked_at: Option<i64>) -> UpdateStatus {
@@ -245,7 +275,7 @@ pub async fn check_for_updates(
             .map(str::trim)
             .filter(|u| !u.is_empty())
             .map(|u| u.to_string())
-            .unwrap_or_else(|| s.update.manifest_url.trim().to_string());
+            .unwrap_or_else(|| resolve_effective_manifest_url(&s.update.manifest_url));
         (url, s.update.auth_token.clone())
     };
 
@@ -463,8 +493,13 @@ pub async fn download_and_install_update(
     };
 
     // Refresh manifest right before downloading so SHA-256 and URL are authoritative
-    let manifest_url = state.settings.lock().await.update.manifest_url.trim().to_string();
-    let auth_token = state.settings.lock().await.update.auth_token.clone();
+    let (manifest_url, auth_token) = {
+        let s = state.settings.lock().await;
+        (
+            resolve_effective_manifest_url(&s.update.manifest_url),
+            s.update.auth_token.clone(),
+        )
+    };
     if manifest_url.is_empty() {
         return Err("未配置自动更新清单地址，开源版请前往 GitHub Releases 获取最新版本".to_string());
     }
@@ -807,5 +842,20 @@ mod tests {
         assert_eq!(decoded, raw);
         #[cfg(target_os = "windows")]
         assert!(verify_executable_magic(&decoded).is_ok());
+    }
+
+    #[test]
+    fn test_resolve_effective_manifest_url_fallback_and_opt_out() {
+        let def = crate::models::default_update_manifest_url();
+        assert!(!def.is_empty());
+        assert!(def.ends_with("/latest.json"));
+        assert_eq!(resolve_effective_manifest_url(""), def);
+        assert_eq!(resolve_effective_manifest_url("   "), def);
+        assert_eq!(resolve_effective_manifest_url("off"), "");
+        assert_eq!(resolve_effective_manifest_url("DISABLED"), "");
+        assert_eq!(
+            resolve_effective_manifest_url("  https://custom.example/latest.json  "),
+            "https://custom.example/latest.json"
+        );
     }
 }

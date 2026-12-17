@@ -557,12 +557,12 @@ pub struct WeeklyWarmupRuntime {
     pub next_target_email: Option<String>,
 }
 
-fn default_update_manifest_url() -> String {
+pub(crate) fn default_update_manifest_url() -> String {
     option_env!("GRAVITYHUB_DEFAULT_MANIFEST_URL")
         .or_else(|| option_env!("GRAVITYHUB_UPDATE_MANIFEST_URL"))
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .unwrap_or("")
+        .unwrap_or("https://github.com/gravityhub-app/gravityhub/releases/latest/download/latest.json")
         .to_string()
 }
 
