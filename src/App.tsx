@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { CheckCircle2, Info, ShieldCheck } from 'lucide-react';
-import { api, IS_GATEWAY_ENABLED, isTauriRuntime } from './api';
+import { api, isTauriRuntime } from './api';
 import { TitleBar } from './components/TitleBar';
 import { UpdateModal } from './components/UpdateModal';
 import { UserGuideModal } from './components/UserGuideModal';
@@ -238,15 +238,14 @@ export function App() {
   );
 
   const effectiveUpdateStatus: UpdateStatus | null = updateStatus || snapshot?.update_status || null;
-  const appVersionLabel = snapshot?.app_version || effectiveUpdateStatus?.current_version || '0.2.0';
+  const appVersionLabel = snapshot?.app_version || effectiveUpdateStatus?.current_version || '0.3.3';
   const runningCount = snapshot?.instances.filter((i) => i.running).length ?? 0;
-  const effectiveTab: NavTab = !IS_GATEWAY_ENABLED && tab === ('gateway' as NavTab) ? 'workspace' : tab;
 
   return (
     <div className="app-shell">
       <WindowResizeHandles />
       <TitleBar
-        activeTab={effectiveTab}
+        activeTab={tab}
         onSelectTab={setTab}
         runningCount={runningCount}
         theme={theme}
@@ -263,7 +262,7 @@ export function App() {
           </div>
         ) : (
           <>
-            {effectiveTab === 'workspace' && (
+            {tab === 'workspace' && (
               <WorkspacePage
                 snapshot={snapshot}
                 busyAction={busyAction}
@@ -309,14 +308,14 @@ export function App() {
                 onRefreshDashboard={handleRefreshDashboardSilent}
               />
             )}
-{effectiveTab === 'family' && (
+{tab === 'family' && (
               <FamilyPage
                 accounts={snapshot.accounts}
                 onNotify={showToast}
                 onRefreshDashboard={handleRefreshDashboardSilent}
               />
             )}
-            {effectiveTab === 'usage' && (
+            {tab === 'usage' && (
               <UsagePage
                 onNotify={showToast}
                 onOpenRequests={(filter) => {
@@ -325,14 +324,14 @@ export function App() {
                 }}
               />
             )}
-            {effectiveTab === 'requests' && (
+            {tab === 'requests' && (
               <RequestsPage
                 externalFilter={requestsFilter}
                 onClearExternalFilter={() => setRequestsFilter(null)}
               />
             )}
-            {effectiveTab === 'totp' && <TotpToolsPage />}
-            {effectiveTab === 'settings' && (
+            {tab === 'totp' && <TotpToolsPage />}
+            {tab === 'settings' && (
               <SettingsPage
                 snapshot={snapshot}
                 busyAction={busyAction}

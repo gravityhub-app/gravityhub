@@ -2,6 +2,13 @@
 
 All notable changes to GravityHub will be documented in this file.
 
+## [0.3.3] - 2026-12-17
+
+### Removed & Simplified
+- **Unified Zero-Proxy Architecture**: Completely removed legacy unused local API routing pages, proxy-pool scaffolding, and 18 YAML specs (~16,000 lines of dead code) along with optional `serde-yaml` / `unsafe-libyaml` dependencies.
+- **Single Upstream Codebase**: Main development repository and public open-source releases now share the exact same Zero-Proxy & Local-First desktop app and `ghub` CLI binaries without feature splits or divergence.
+- **Lossless Local Data Compatibility**: Verified existing `~/.gravityhub/vault.enc` and `config.json` files containing historical gateway fields continue to deserialize seamlessly with zero data loss.
+
 ## [0.3.2] - 2026-12-16
 
 ### Added & Improved

@@ -721,20 +721,37 @@ pub async fn fetch_userinfo_email(client: &Client, access_token: &str) -> Result
         .ok_or_else(|| "Google 返回中缺少有效 email".to_string())
 }
 
-pub async fn ensure_access_token(
+pub(crate) fn compute_token_refresh_lead_secs(email: &str) -> i64 {
+    let norm = email.trim().to_lowercase();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in norm.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let stable_offset = (hash % 721) as i64; // 0..=720s (12 min spread across accounts)
+    let jitter: i64 = {
+        use rand::Rng;
+        rand::thread_rng().gen_range(0..=180)
+    };
+    (180 + stable_offset + jitter).clamp(180, 1080)
+}
+
+async fn ensure_access_token_inner(
     client: &Client,
     acc: &mut AccountRecord,
+    require_id_token: bool,
 ) -> Result<String, String> {
     let has_id = acc
         .id_token
         .as_deref()
         .map(|s| !s.is_empty())
         .unwrap_or(false);
-    if has_id {
+    if !require_id_token || has_id {
         if let (Some(tok), Some(exp)) = (&acc.access_token, &acc.expiry) {
             if !tok.is_empty() {
                 if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(exp) {
-                    if dt.with_timezone(&Utc) > Utc::now() + Duration::seconds(180) {
+                    let lead = compute_token_refresh_lead_secs(&acc.email);
+                    if dt.with_timezone(&Utc) > Utc::now() + Duration::seconds(lead) {
                         return Ok(tok.clone());
                     }
                 }
@@ -748,6 +765,20 @@ pub async fn ensure_access_token(
     }
     acc.expiry = Some(exp);
     Ok(tok)
+}
+
+pub async fn ensure_access_token(
+    client: &Client,
+    acc: &mut AccountRecord,
+) -> Result<String, String> {
+    ensure_access_token_inner(client, acc, false).await
+}
+
+pub async fn ensure_access_token_for_credential(
+    client: &Client,
+    acc: &mut AccountRecord,
+) -> Result<String, String> {
+    ensure_access_token_inner(client, acc, true).await
 }
 
 fn pct_status(rem: f64) -> String {
@@ -872,7 +903,11 @@ pub async fn fetch_account_quota(
     let token = match ensure_access_token(client, acc).await {
         Ok(t) => t,
         Err(e) => {
-            if e.contains("400") || e.contains("invalid_grant") {
+            if e.contains("400")
+                || e.contains("invalid_grant")
+                || e.contains("invalid_client")
+                || e.contains("unauthorized_client")
+            {
                 acc.tos_status = "auth_expired".to_string();
                 acc.tos_reason = Some("登录凭证已过期，需重新授权登录".to_string());
                 acc.appeal_url = None;
@@ -976,6 +1011,7 @@ pub async fn fetch_account_quota(
         if txt.contains("TOS_VIOLATION") || txt.contains("ACCOUNT_DISABLED") {
             acc.tos_status = "tos_violation".to_string();
             acc.tos_reason = Some("Google 服务条款受限 (TOS_VIOLATION)".to_string());
+            acc.tos_checked_at = Some(Utc::now().timestamp());
             return Err(format!("查询配额失败 ({code})"));
         }
         if is_subscription_required_403(code.as_u16(), &txt, &plan_tier) {
@@ -1650,7 +1686,11 @@ pub async fn probe_account_tos(
     let token = match ensure_access_token(client, acc).await {
         Ok(t) => t,
         Err(e) => {
-            if e.contains("400") || e.contains("invalid_grant") {
+            if e.contains("400")
+                || e.contains("invalid_grant")
+                || e.contains("invalid_client")
+                || e.contains("unauthorized_client")
+            {
                 acc.tos_status = "auth_expired".to_string();
                 acc.tos_reason = Some("登录凭证已过期，需重新授权登录".to_string());
                 acc.appeal_url = None;
@@ -2192,5 +2232,59 @@ mod tests {
         assert!(id.ends_with(".apps.googleusercontent.com"));
         assert!(sec.starts_with(&format!("{}{}", std::hint::black_box("GOCSPX"), "-")));
         assert_eq!(sec.len(), 35, "GOCSPX secret must be exactly 35 bytes without trailing rdata");
+    }
+
+    #[test]
+    fn test_token_refresh_lead_secs_bounds_and_dispersion() {
+        let mut leads = std::collections::HashSet::new();
+        for email in [
+            "alpha@example.com",
+            "beta@example.com",
+            "gamma@example.com",
+            "delta@example.com",
+            "epsilon@example.com",
+        ] {
+            let lead = compute_token_refresh_lead_secs(email);
+            assert!(
+                (180..=1080).contains(&lead),
+                "lead {lead} out of [180, 1080] for {email}"
+            );
+            leads.insert(lead);
+        }
+        assert!(
+            leads.len() >= 2,
+            "multiple accounts should stagger refresh leads instead of firing at one fixed second"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ensure_access_token_reuses_without_id_token() {
+        let future_exp = (Utc::now() + Duration::seconds(2400))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let mut acc = AccountRecord {
+            email: "no-id@example.com".to_string(),
+            label: None,
+            refresh_token: "1//invalid-should-not-be-called".to_string(),
+            access_token: Some("ya29.cached-token-ok".to_string()),
+            id_token: None,
+            expiry: Some(future_exp),
+            project_id: None,
+            source: "test".to_string(),
+            disabled: false,
+            tos_status: "ok".to_string(),
+            tos_reason: None,
+            appeal_url: None,
+            tos_checked_at: None,
+            quota: None,
+            totp_secret: None,
+            backup_codes: None,
+            added_at: 0,
+        };
+        let client = Client::new();
+        let tok = ensure_access_token(&client, &mut acc)
+            .await
+            .expect("should reuse valid cached access_token even without id_token");
+        assert_eq!(tok, "ya29.cached-token-ok");
     }
 }

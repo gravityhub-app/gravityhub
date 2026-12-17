@@ -313,6 +313,65 @@ async function sendWebhookAlert(webhookUrl, title, text, meta = {}) {
 
 let _familySchemaEnsured = false;
 
+const AUTH_CACHE_TTL = 60;
+const BOARD_CACHE_TTL = 45;
+const REPORT_THROTTLE_SECS = 60;
+const MAX_AUTH_CACHE_ENTRIES = 256;
+const MAX_BOARD_CACHE_ENTRIES = 256;
+const MAX_REPORT_CACHE_ENTRIES = 512;
+
+const _authMemberCache = new Map();
+const _boardCache = new Map();
+const _reportThrottleCache = new Map();
+
+function evictMapIfNeeded(map, maxEntries) {
+  while (map.size >= maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
+
+function getCachedBoard(groupId, role, memberId, now = nowSec()) {
+  const key = `${groupId}:${role}:${memberId}`;
+  const entry = _boardCache.get(key);
+  if (!entry) return null;
+  if (entry.exp <= now) {
+    _boardCache.delete(key);
+    return null;
+  }
+  return entry.board;
+}
+
+function setCachedBoard(groupId, role, memberId, board, now = nowSec()) {
+  if (!board || typeof board !== 'object') return;
+  const key = `${groupId}:${role}:${memberId}`;
+  evictMapIfNeeded(_boardCache, MAX_BOARD_CACHE_ENTRIES);
+  _boardCache.set(key, { board, exp: now + BOARD_CACHE_TTL });
+}
+
+function invalidateGroupCaches(groupId, { clearAuth = false, clearThrottle = false } = {}) {
+  const prefix = `${groupId}:`;
+  for (const k of _boardCache.keys()) {
+    if (k.startsWith(prefix)) _boardCache.delete(k);
+  }
+  if (clearThrottle) {
+    for (const [k, v] of _reportThrottleCache.entries()) {
+      if (v && v.groupId === groupId) _reportThrottleCache.delete(k);
+    }
+  }
+  if (clearAuth) {
+    _authMemberCache.clear();
+  }
+}
+
+export function __resetFamilyCachesForTests() {
+  _familySchemaEnsured = false;
+  _authMemberCache.clear();
+  _boardCache.clear();
+  _reportThrottleCache.clear();
+}
+
 async function ensureFamilySchema(db) {
   if (_familySchemaEnsured) return;
   // Idempotent lightweight safeguard so freshly bound empty D1 works immediately even if user forgot migration.
@@ -337,10 +396,20 @@ async function authenticateMember(request, db) {
   const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
   if (!token) return null;
   const th = await sha256Hex(token);
+  const now = nowSec();
+  const cached = _authMemberCache.get(th);
+  if (cached) {
+    if (cached.exp > now) return cached.member;
+    _authMemberCache.delete(th);
+  }
   const row = await db
     .prepare('SELECT * FROM family_members WHERE token_hash = ? AND status != ? LIMIT 1')
     .bind(th, 'revoked')
     .first();
+  if (row) {
+    evictMapIfNeeded(_authMemberCache, MAX_AUTH_CACHE_ENTRIES);
+    _authMemberCache.set(th, { member: row, exp: now + AUTH_CACHE_TTL });
+  }
   return row || null;
 }
 
@@ -432,39 +501,52 @@ function evaluateAlignment(memberId, role, witnesses, managerResetAt, now) {
   };
 }
 
-async function computeGroupBoard(db, groupId, viewerMember) {
+async function computeGroupBoard(db, groupId, viewerMember, preloaded = null) {
   const now = nowSec();
-  const group = await db.prepare('SELECT * FROM family_groups WHERE id = ?').bind(groupId).first();
+  const group = preloaded?.group || (await db.prepare('SELECT * FROM family_groups WHERE id = ?').bind(groupId).first());
   if (!group) return null;
   const rules = parseRules(group.rules_json);
+  const isManager = viewerMember.role === 'manager';
 
   const [membersRes, devicesRes, witnessRes, dropsRes, soloRes, auditRes] = await Promise.all([
-    db.prepare('SELECT * FROM family_members WHERE group_id = ? AND status != ? ORDER BY role DESC, created_at ASC').bind(groupId, 'revoked').all(),
-    db.prepare('SELECT * FROM family_devices WHERE group_id = ?').bind(groupId).all(),
-    db.prepare('SELECT * FROM family_quota_witnesses WHERE group_id = ?').bind(groupId).all(),
-    db.prepare('SELECT * FROM family_drop_snapshots WHERE group_id = ? AND detected_at >= ? ORDER BY detected_at DESC LIMIT 30').bind(groupId, now - 14 * DAY_SECS).all(),
+    preloaded?.members
+      ? Promise.resolve({ results: preloaded.members })
+      : db.prepare('SELECT * FROM family_members WHERE group_id = ? AND status != ? ORDER BY role DESC, created_at ASC').bind(groupId, 'revoked').all(),
+    preloaded?.devices
+      ? Promise.resolve({ results: preloaded.devices })
+      : db.prepare('SELECT * FROM family_devices WHERE group_id = ?').bind(groupId).all(),
+    preloaded?.witnesses
+      ? Promise.resolve({ results: preloaded.witnesses })
+      : db.prepare('SELECT * FROM family_quota_witnesses WHERE group_id = ?').bind(groupId).all(),
+    isManager
+      ? db.prepare('SELECT * FROM family_drop_snapshots WHERE group_id = ? AND detected_at >= ? ORDER BY detected_at DESC LIMIT 30').bind(groupId, now - 14 * DAY_SECS).all()
+      : Promise.resolve({ results: [] }),
     db.prepare('SELECT * FROM family_solo_samples WHERE group_id = ? AND detected_at >= ? ORDER BY detected_at DESC LIMIT 120').bind(groupId, now - 30 * DAY_SECS).all(),
-    db.prepare('SELECT * FROM family_audit_events WHERE group_id = ? ORDER BY created_at DESC LIMIT 40').bind(groupId).all(),
+    isManager
+      ? db.prepare('SELECT * FROM family_audit_events WHERE group_id = ? ORDER BY created_at DESC LIMIT 40').bind(groupId).all()
+      : Promise.resolve({ results: [] }),
   ]);
 
   const members = membersRes.results || [];
   const devices = devicesRes.results || [];
   const witnesses = witnessRes.results || [];
-  const membersById = new Map(members.map((m) => [m.id, m]));
+  const membersById = preloaded?.membersById || new Map(members.map((m) => [m.id, m]));
 
-  const g7 = reconcilePoolWitnesses(witnesses, membersById, 'gemini-7d', now);
-  const g5 = reconcilePoolWitnesses(witnesses, membersById, 'gemini-5h', now);
-  const c7 = reconcilePoolWitnesses(witnesses, membersById, '3p-7d', now);
-  const c5 = reconcilePoolWitnesses(witnesses, membersById, '3p-5h', now);
+  const g7 = preloaded?.g7 || reconcilePoolWitnesses(witnesses, membersById, 'gemini-7d', now);
+  const g5 = preloaded?.g5 || reconcilePoolWitnesses(witnesses, membersById, 'gemini-5h', now);
+  const c7 = preloaded?.c7 || reconcilePoolWitnesses(witnesses, membersById, '3p-7d', now);
+  const c5 = preloaded?.c5 || reconcilePoolWitnesses(witnesses, membersById, '3p-5h', now);
 
   const gStart = g7.cycle_start_at || Math.floor((now - WEEK_SECS) / HOUR_SECS) * HOUR_SECS;
   const cStart = c7.cycle_start_at || Math.floor((now - WEEK_SECS) / HOUR_SECS) * HOUR_SECS;
-  const earliest = Math.min(gStart, cStart);
+  const earliest = preloaded?.earliest ?? Math.min(gStart, cStart);
 
-  const bucketsRes = await db
-    .prepare('SELECT member_id, device_id, hour_ts, model, pool, requests, input_tokens, output_tokens, cache_read_tokens, cost_usd FROM family_usage_buckets WHERE group_id = ? AND hour_ts >= ?')
-    .bind(groupId, earliest)
-    .all();
+  const bucketsRes = preloaded?.buckets
+    ? { results: preloaded.buckets }
+    : await db
+        .prepare('SELECT member_id, device_id, hour_ts, model, pool, requests, input_tokens, output_tokens, cache_read_tokens, cost_usd FROM family_usage_buckets WHERE group_id = ? AND hour_ts >= ?')
+        .bind(groupId, earliest)
+        .all();
   const buckets = bucketsRes.results || [];
 
   const agg = new Map();
@@ -795,34 +877,55 @@ async function computeGroupBoard(db, groupId, viewerMember) {
   return resp;
 }
 
-async function evaluateDropAndSoloOnReport(db, group, rules, reporterMember, now) {
-  const membersRes = await db
-    .prepare('SELECT id, role, display_name, status FROM family_members WHERE group_id = ? AND status != ?')
-    .bind(group.id, 'revoked')
-    .all();
-  const members = membersRes.results || [];
-  const membersById = new Map(members.map((m) => [m.id, m]));
-  const devicesRes = await db.prepare('SELECT * FROM family_devices WHERE group_id = ?').bind(group.id).all();
-  const devices = devicesRes.results || [];
-  const witnessRes = await db.prepare('SELECT * FROM family_quota_witnesses WHERE group_id = ?').bind(group.id).all();
-  const witnesses = witnessRes.results || [];
+async function evaluateDropAndSoloOnReport(db, group, rules, reporterMember, now, preloaded = null) {
+  let members = preloaded?.members;
+  let devices = preloaded?.devices;
+  let witnesses = preloaded?.witnesses;
+  if (!members || !devices || !witnesses) {
+    const [membersRes, devicesRes, witnessRes] = await Promise.all([
+      members
+        ? Promise.resolve({ results: members })
+        : db.prepare('SELECT id, role, display_name, status FROM family_members WHERE group_id = ? AND status != ?').bind(group.id, 'revoked').all(),
+      devices ? Promise.resolve({ results: devices }) : db.prepare('SELECT * FROM family_devices WHERE group_id = ?').bind(group.id).all(),
+      witnesses ? Promise.resolve({ results: witnesses }) : db.prepare('SELECT * FROM family_quota_witnesses WHERE group_id = ?').bind(group.id).all(),
+    ]);
+    members = membersRes.results || [];
+    devices = devicesRes.results || [];
+    witnesses = witnessRes.results || [];
+  }
+  const membersById = preloaded?.membersById || new Map(members.map((m) => [m.id, m]));
 
   for (const [pool, poolKey] of [
     ['gemini', 'gemini-7d'],
     ['third_party', '3p-7d'],
   ]) {
-    const info = reconcilePoolWitnesses(witnesses, membersById, poolKey, now);
+    const info =
+      pool === 'gemini'
+        ? preloaded?.g7 || reconcilePoolWitnesses(witnesses, membersById, poolKey, now)
+        : preloaded?.c7 || reconcilePoolWitnesses(witnesses, membersById, poolKey, now);
     if (!info.available || info.remaining_pct === null) continue;
 
     const cycleStart = info.cycle_start_at || Math.floor((now - WEEK_SECS) / HOUR_SECS) * HOUR_SECS;
-    const sumRow = await db
-      .prepare(
-        'SELECT COALESCE(SUM(cost_usd), 0) AS usd, COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens), 0) AS toks FROM family_usage_buckets WHERE group_id = ? AND pool = ? AND hour_ts >= ?',
-      )
-      .bind(group.id, pool, cycleStart)
-      .first();
-    const curUsd = Number(sumRow?.usd || 0);
-    const curToks = Number(sumRow?.toks || 0);
+    let curUsd = 0;
+    let curToks = 0;
+    if (Array.isArray(preloaded?.buckets)) {
+      for (const b of preloaded.buckets) {
+        const bPool = b.pool === 'third_party' ? 'third_party' : 'gemini';
+        if (bPool === pool && Number(b.hour_ts || 0) >= cycleStart) {
+          curUsd += Number(b.cost_usd || 0);
+          curToks += Number(b.input_tokens || 0) + Number(b.output_tokens || 0) + Number(b.cache_read_tokens || 0);
+        }
+      }
+    } else {
+      const sumRow = await db
+        .prepare(
+          'SELECT COALESCE(SUM(cost_usd), 0) AS usd, COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens), 0) AS toks FROM family_usage_buckets WHERE group_id = ? AND pool = ? AND hour_ts >= ?',
+        )
+        .bind(group.id, pool, cycleStart)
+        .first();
+      curUsd = Number(sumRow?.usd || 0);
+      curToks = Number(sumRow?.toks || 0);
+    }
 
     const prevWm = await db
       .prepare('SELECT * FROM family_pool_watermarks WHERE group_id = ? AND pool = ?')
@@ -1105,6 +1208,7 @@ async function handleFamilyRequest(request, env, parts, url) {
       'info',
       `成员 ${finalName}（${emailMasked || '未公开邮箱'}）完成自助绑定入组`,
     );
+    invalidateGroupCaches(group.id, { clearAuth: true });
 
     return jsonResp({
       ok: true,
@@ -1128,8 +1232,16 @@ async function handleFamilyRequest(request, env, parts, url) {
 
   // GET /v1/family/board
   if (parts.length === 3 && parts[2] === 'board' && request.method === 'GET') {
+    const forceFresh = url.searchParams.get('fresh') === '1';
+    if (!forceFresh) {
+      const cachedBoard = getCachedBoard(authMember.group_id, authMember.role, authMember.id);
+      if (cachedBoard) {
+        return jsonResp({ ...cachedBoard, cached: true });
+      }
+    }
     const board = await computeGroupBoard(db, authMember.group_id, authMember);
     if (!board) return jsonResp({ ok: false, error: '家庭组不存在' }, 404);
+    setCachedBoard(authMember.group_id, authMember.role, authMember.id, board);
     return jsonResp(board);
   }
 
@@ -1139,6 +1251,18 @@ async function handleFamilyRequest(request, env, parts, url) {
     const ts = nowSec();
     const deviceId = String(body.device_id || '').trim().slice(0, 64);
     if (!deviceId) return jsonResp({ ok: false, error: '缺少 device_id' }, 400);
+
+    const throttleKey = `${authMember.id}:${deviceId}`;
+    const throttledEntry = _reportThrottleCache.get(throttleKey);
+    if (throttledEntry && ts - throttledEntry.ts < REPORT_THROTTLE_SECS) {
+      const freshBoard = getCachedBoard(authMember.group_id, authMember.role, authMember.id, ts);
+      return jsonResp({
+        ...throttledEntry.payload,
+        accepted_buckets: 0,
+        throttled: true,
+        board: freshBoard || throttledEntry.payload.board || null,
+      });
+    }
 
     const group = await db.prepare('SELECT * FROM family_groups WHERE id = ?').bind(authMember.group_id).first();
     if (!group) return jsonResp({ ok: false, error: '家庭组不存在' }, 404);
@@ -1326,9 +1450,54 @@ async function handleFamilyRequest(request, env, parts, url) {
       }
     }
 
-    // 4. Reconcile drops / solo rate & compute live lock_state
-    await evaluateDropAndSoloOnReport(db, group, rules, authMember, ts);
-    const board = await computeGroupBoard(db, authMember.group_id, authMember);
+    // 4. Single-pass preload & reconcile drops / solo rate / live lock_state
+    let nextGroupPlan = '';
+    for (const w of witnesses) {
+      const pk = String(w.pool_key || '').trim();
+      const pt = String(w.plan_tier || '').slice(0, 32);
+      if (authMember.role === 'manager' && ['gemini-5h', 'gemini-7d', '3p-5h', '3p-7d'].includes(pk) && pt && pt !== group.plan_tier) {
+        nextGroupPlan = pt;
+      }
+    }
+    const effectiveGroup = nextGroupPlan ? { ...group, plan_tier: nextGroupPlan } : group;
+
+    const [membersRes, devicesRes, witnessRes] = await Promise.all([
+      db.prepare('SELECT * FROM family_members WHERE group_id = ? AND status != ? ORDER BY role DESC, created_at ASC').bind(authMember.group_id, 'revoked').all(),
+      db.prepare('SELECT * FROM family_devices WHERE group_id = ?').bind(authMember.group_id).all(),
+      db.prepare('SELECT * FROM family_quota_witnesses WHERE group_id = ?').bind(authMember.group_id).all(),
+    ]);
+    const allMembers = membersRes.results || [];
+    const allDevices = devicesRes.results || [];
+    const allWitnesses = witnessRes.results || [];
+    const membersById = new Map(allMembers.map((m) => [m.id, m]));
+    const g7 = reconcilePoolWitnesses(allWitnesses, membersById, 'gemini-7d', ts);
+    const g5 = reconcilePoolWitnesses(allWitnesses, membersById, 'gemini-5h', ts);
+    const c7 = reconcilePoolWitnesses(allWitnesses, membersById, '3p-7d', ts);
+    const c5 = reconcilePoolWitnesses(allWitnesses, membersById, '3p-5h', ts);
+    const gStart = g7.cycle_start_at || Math.floor((ts - WEEK_SECS) / HOUR_SECS) * HOUR_SECS;
+    const cStart = c7.cycle_start_at || Math.floor((ts - WEEK_SECS) / HOUR_SECS) * HOUR_SECS;
+    const earliest = Math.min(gStart, cStart);
+
+    const allBucketsRes = await db
+      .prepare('SELECT member_id, device_id, hour_ts, model, pool, requests, input_tokens, output_tokens, cache_read_tokens, cost_usd FROM family_usage_buckets WHERE group_id = ? AND hour_ts >= ?')
+      .bind(authMember.group_id, earliest)
+      .all();
+    const preloaded = {
+      group: effectiveGroup,
+      members: allMembers,
+      membersById,
+      devices: allDevices,
+      witnesses: allWitnesses,
+      buckets: allBucketsRes.results || [],
+      g7,
+      g5,
+      c7,
+      c5,
+      earliest,
+    };
+
+    await evaluateDropAndSoloOnReport(db, effectiveGroup, rules, authMember, ts, preloaded);
+    const board = await computeGroupBoard(db, authMember.group_id, authMember, preloaded);
 
     // Quota threshold alert check (rate-limited to 1 per 4h per member/kind)
     const selfRow = board?.members?.find((m) => m.id === authMember.id);
@@ -1354,7 +1523,7 @@ async function handleFamilyRequest(request, env, parts, url) {
       }
     }
 
-    return jsonResp({
+    const respPayload = {
       ok: true,
       accepted_buckets: acceptedBuckets,
       wipe_detected: wipeDetected,
@@ -1362,7 +1531,16 @@ async function handleFamilyRequest(request, env, parts, url) {
       lock_state: board?.my_lock_state || { locked_pools: [], reason: '' },
       alignment: selfRow?.alignment || null,
       board: board || null,
-    });
+    };
+
+    invalidateGroupCaches(authMember.group_id);
+    if (board) {
+      setCachedBoard(authMember.group_id, authMember.role, authMember.id, board, ts);
+    }
+    evictMapIfNeeded(_reportThrottleCache, MAX_REPORT_CACHE_ENTRIES);
+    _reportThrottleCache.set(throttleKey, { groupId: authMember.group_id, ts, payload: respPayload });
+
+    return jsonResp(respPayload);
   }
 
   // Manager-only routes: /v1/family/groups/:gid/...
@@ -1456,6 +1634,7 @@ async function handleFamilyRequest(request, env, parts, url) {
         ph: Object.keys(poolHint).length ? poolHint : undefined,
       };
       const inviteCode = `GHFAM1.${base64UrlEncodeJson(payload)}`;
+      invalidateGroupCaches(gid);
 
       return jsonResp({
         ok: true,
@@ -1478,6 +1657,7 @@ async function handleFamilyRequest(request, env, parts, url) {
         .bind(nextName, nextMgrName, JSON.stringify(nextRules), ts, gid)
         .run();
       await logAuditEvent(db, gid, authMember.id, 'RULES_UPDATED', 'info', `管理员更新家庭组规则（策略：${nextRules.policy_mode}）`);
+      invalidateGroupCaches(gid, { clearThrottle: true });
       return jsonResp({ ok: true, name: nextName, manager_name: nextMgrName, rules: nextRules });
     }
 
@@ -1534,6 +1714,7 @@ async function handleFamilyRequest(request, env, parts, url) {
         nextStatus === 'revoked' || nextStatus === 'locked' ? 'warn' : 'info',
         `管理员更新成员 ${nextName}：状态=${nextStatus}，份额=${nextGem}%/${nextCla}%`,
       );
+      invalidateGroupCaches(gid, { clearAuth: true, clearThrottle: true });
       return jsonResp({ ok: true, member_id: mid, status: nextStatus });
     }
   }

@@ -14,7 +14,6 @@ import {
   Sparkles,
 X,
 } from 'lucide-react';
-import { IS_GATEWAY_ENABLED } from '../api';
 
 interface UserGuideModalProps {
   onClose: () => void;
@@ -61,14 +60,8 @@ const GUIDE_SECTIONS: GuideSectionMeta[] = [
   },
 ];
 
-const VISIBLE_GUIDE_SECTIONS = IS_GATEWAY_ENABLED
-  ? GUIDE_SECTIONS
-  : GUIDE_SECTIONS.filter((sec) => sec.id !== ('gateway' as GuideSectionId));
-
 export function UserGuideModal({ onClose }: UserGuideModalProps) {
   const [activeSection, setActiveSection] = useState<GuideSectionId>('quickstart');
-  const currentSection: GuideSectionId =
-    !IS_GATEWAY_ENABLED && activeSection === ('gateway' as GuideSectionId) ? 'quickstart' : activeSection;
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -117,9 +110,9 @@ export function UserGuideModal({ onClose }: UserGuideModalProps) {
         {/* Body: Left Nav + Relaxed Right Reader */}
         <div className="guide-body">
           <aside className="guide-sidebar" aria-label="指南章节导航">
-            {VISIBLE_GUIDE_SECTIONS.map((sec) => {
+            {GUIDE_SECTIONS.map((sec) => {
               const Icon = sec.icon;
-              const isActive = currentSection === sec.id;
+              const isActive = activeSection === sec.id;
               return (
                 <button
                   key={sec.id}
@@ -145,7 +138,7 @@ export function UserGuideModal({ onClose }: UserGuideModalProps) {
           </aside>
 
           <div className="guide-content">
-            {currentSection === 'quickstart' && (
+            {activeSection === 'quickstart' && (
               <div className="guide-article">
                 <div className="guide-section-head">
                   <Sparkles size={18} color="var(--accent-primary)" />
@@ -222,7 +215,7 @@ export function UserGuideModal({ onClose }: UserGuideModalProps) {
               </div>
             )}
 
-            {currentSection === 'risk' && (
+            {activeSection === 'risk' && (
               <div className="guide-article">
                 <div className="guide-section-head">
                   <ShieldCheck size={18} color="var(--accent-primary)" />
@@ -308,7 +301,7 @@ export function UserGuideModal({ onClose }: UserGuideModalProps) {
               </div>
             )}
 
-            {currentSection === 'workspace' && (
+            {activeSection === 'workspace' && (
               <div className="guide-article">
                 <div className="guide-section-head">
                   <Monitor size={18} color="var(--accent-primary)" />
@@ -347,7 +340,7 @@ export function UserGuideModal({ onClose }: UserGuideModalProps) {
               </div>
             )}
 
-{currentSection === 'sync' && (
+{activeSection === 'sync' && (
               <div className="guide-article">
                 <div className="guide-section-head">
                   <BarChart3 size={18} color="var(--accent-primary)" />

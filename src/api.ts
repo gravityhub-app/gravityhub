@@ -21,8 +21,6 @@ UsageRequestItem,
   UsageSummary,
 } from './types';
 
-export const IS_GATEWAY_ENABLED = false;
-
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }

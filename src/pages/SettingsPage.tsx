@@ -30,7 +30,7 @@ import {
   Sparkles,
   Timer,
 } from 'lucide-react';
-import { api, IS_GATEWAY_ENABLED } from '../api';
+import { api } from '../api';
 import { AccountJsonModal } from '../components/AccountJsonModal';
 import { TierBadge } from '../components/TierBadge';
 import type {
@@ -339,9 +339,7 @@ export function SettingsPage({
               </span>
             </div>
             <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 3, lineHeight: 1.5 }}>
-              {IS_GATEWAY_ENABLED
-                ? '包含快速上手步骤、Local-First 安全架构原则、多开窗口与 API 网关完整说明，建议首次使用前仔细阅读。'
-                : '包含快速上手步骤、Zero-Proxy & Local-First 安全架构原则、多开窗口与只读用量统计说明，建议首次使用前仔细阅读。'}
+              包含快速上手步骤、Zero-Proxy &amp; Local-First 安全架构原则、多开窗口与只读用量统计说明，建议首次使用前仔细阅读。
             </div>
           </div>
         </div>

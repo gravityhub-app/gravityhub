@@ -43,6 +43,8 @@ pub struct SharedState {
     pub main_window_visible: AtomicBool,
     pub last_full_quota_refresh_at: AtomicI64,
     pub full_quota_refresh_lock: Mutex<()>,
+    pub quota_failure_backoff: Mutex<HashMap<String, (u32, i64)>>,
+    pub next_hot_quota_check_at: AtomicI64,
 }
 
 impl SharedState {
@@ -77,6 +79,8 @@ impl SharedState {
             main_window_visible: AtomicBool::new(false),
             last_full_quota_refresh_at: AtomicI64::new(0),
             full_quota_refresh_lock: Mutex::new(()),
+            quota_failure_backoff: Mutex::new(HashMap::new()),
+            next_hot_quota_check_at: AtomicI64::new(0),
         }
     }
 }
@@ -295,7 +299,7 @@ async fn run_primary_keyring_guard_tick(
                 return;
             };
             let client = crate::google_api::build_http_client();
-            let Ok(access_token) = crate::google_api::ensure_access_token(&client, &mut acc).await
+            let Ok(access_token) = crate::google_api::ensure_access_token_for_credential(&client, &mut acc).await
             else {
                 return;
             };
@@ -837,22 +841,81 @@ fn has_overdue_reset_window(acc: &AccountRecord, now_ts: i64) -> bool {
         .any(|p| check_window(p.remaining_pct, &p.reset_time))
 }
 
-/// Immediately refresh only accounts whose quota reset window has just elapsed, with per-account 60s backoff.
+pub(crate) fn compute_failure_backoff_secs(fail_count: u32) -> i64 {
+    match fail_count {
+        0 => 0,
+        1 => 900,    // 15 minutes
+        2 => 3600,   // 1 hour
+        3 => 14400,  // 4 hours
+        _ => 86400,  // 24 hours
+    }
+}
+
+pub(crate) fn account_metadata_mutated(
+    before_status: &str,
+    before_checked: Option<i64>,
+    before_token: Option<&str>,
+    acc: &AccountRecord,
+) -> bool {
+    acc.tos_status != before_status
+        || acc.tos_checked_at != before_checked
+        || acc.access_token.as_deref() != before_token
+}
+
+pub(crate) fn next_jittered_hot_interval_secs() -> i64 {
+    use rand::Rng;
+    rand::thread_rng().gen_range(720..=1080) // 12 to 18 minutes
+}
+
+pub(crate) async fn stagger_delay_ms(min_ms: u64, max_ms: u64) {
+    let ms = {
+        use rand::Rng;
+        rand::thread_rng().gen_range(min_ms..=max_ms)
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+}
+
+pub(crate) async fn record_quota_attempt_outcome(
+    state: &Arc<SharedState>,
+    email: &str,
+    succeeded: bool,
+    now: i64,
+) {
+    let key = email.trim().to_lowercase();
+    let mut map = state.quota_failure_backoff.lock().await;
+    if succeeded {
+        map.remove(&key);
+    } else {
+        let next_cnt = map.get(&key).map(|(c, _)| c.saturating_add(1)).unwrap_or(1);
+        let delay = compute_failure_backoff_secs(next_cnt);
+        map.insert(key, (next_cnt, now + delay));
+    }
+}
+
+/// Immediately refresh only accounts whose quota reset window has just elapsed, with per-account 15m backoff.
 async fn refresh_overdue_reset_accounts(
     state: Arc<SharedState>,
     last_attempt: Arc<Mutex<HashMap<String, i64>>>,
 ) {
     let now = Utc::now().timestamp();
     let accounts = state.vault.lock().await.accounts.clone();
+    let backoff_snap = state.quota_failure_backoff.lock().await.clone();
     let candidates: Vec<AccountRecord> = {
         let mut attempts = last_attempt.lock().await;
         let mut out = Vec::new();
         for acc in accounts {
-            if !has_overdue_reset_window(&acc, now) {
+            if !acc.is_schedulable() || !has_overdue_reset_window(&acc, now) {
                 continue;
             }
             let key = acc.email.trim().to_lowercase();
-            let recent = attempts.get(&key).map(|&t| now - t < 60).unwrap_or(false);
+            if backoff_snap
+                .get(&key)
+                .map(|(_, until)| now < *until)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let recent = attempts.get(&key).map(|&t| now - t < 900).unwrap_or(false);
             if !recent {
                 attempts.insert(key, now);
                 out.push(acc);
@@ -864,19 +927,22 @@ async fn refresh_overdue_reset_accounts(
         return;
     }
     let client = crate::google_api::build_http_client();
-    let updated: Vec<(AccountRecord, bool)> = stream::iter(candidates)
-        .map(|mut acc| {
-            let cli = client.clone();
-            async move {
-                let ok = crate::google_api::fetch_account_quota(&cli, &mut acc)
-                    .await
-                    .is_ok();
-                (acc, ok)
-            }
-        })
-        .buffer_unordered(6)
-        .collect()
-        .await;
+    let mut updated: Vec<(AccountRecord, bool)> = Vec::with_capacity(candidates.len());
+    for (idx, mut acc) in candidates.into_iter().enumerate() {
+        if idx > 0 {
+            stagger_delay_ms(2000, 5000).await;
+        }
+        let prev_status = acc.tos_status.clone();
+        let prev_checked = acc.tos_checked_at;
+        let prev_tok = acc.access_token.clone();
+        let ok = crate::google_api::fetch_account_quota(&client, &mut acc)
+            .await
+            .is_ok();
+        let attempt_now = Utc::now().timestamp();
+        record_quota_attempt_outcome(&state, &acc.email, ok, attempt_now).await;
+        let dirty = ok || account_metadata_mutated(&prev_status, prev_checked, prev_tok.as_deref(), &acc);
+        updated.push((acc, dirty));
+    }
 
     let any_changed = updated.iter().any(|(_, d)| *d);
     if any_changed {
@@ -896,7 +962,7 @@ async fn refresh_overdue_reset_accounts(
     }
 }
 
-pub const FOREGROUND_STALE_REFRESH_SECS: i64 = 300;
+pub const FOREGROUND_STALE_REFRESH_SECS: i64 = 600;
 
 
 fn is_gateway_account_active(_acc: &AccountRecord, _gateway_enabled: bool) -> bool {
@@ -983,11 +1049,12 @@ fn read_family_bound_emails_best_effort() -> HashSet<String> {
 /// accounts produce ZERO outbound requests while minimized to the tray.
 pub async fn run_hot_quota_check(state: Arc<SharedState>) {
     let now = Utc::now().timestamp();
-    let (accounts, gateway_enabled, insts) = {
+    let (accounts, gateway_enabled, insts, backoff_snap) = {
         let v = state.vault.lock().await;
         let insts = state.cached_instances.lock().await.clone();
+        let backoff = state.quota_failure_backoff.lock().await.clone();
 let gw_enabled = false;
-        (v.accounts.clone(), gw_enabled, insts)
+        (v.accounts.clone(), gw_enabled, insts, backoff)
     };
     let family_emails = read_family_bound_emails_best_effort();
     let hot_set = collect_hot_account_emails(&accounts, &insts, gateway_enabled, &family_emails, now);
@@ -1005,11 +1072,18 @@ let gw_enabled = false;
             if !hot_set.contains(&key) {
                 return false;
             }
+            if backoff_snap
+                .get(&key)
+                .map(|(_, until)| now < *until)
+                .unwrap_or(false)
+            {
+                return false;
+            }
             has_overdue_reset_window(acc, now)
                 || acc
                     .quota
                     .as_ref()
-                    .map(|q| now - q.updated_at > 290 || q.model_count == 0)
+                    .map(|q| now - q.updated_at > 540 || q.model_count == 0)
                     .unwrap_or(true)
         })
         .collect();
@@ -1019,19 +1093,22 @@ let gw_enabled = false;
     }
 
     let client = crate::google_api::build_http_client();
-    let updated: Vec<(AccountRecord, bool)> = stream::iter(targets)
-        .map(|mut acc| {
-            let cli = client.clone();
-            async move {
-                let ok = crate::google_api::fetch_account_quota(&cli, &mut acc)
-                    .await
-                    .is_ok();
-                (acc, ok)
-            }
-        })
-        .buffer_unordered(4)
-        .collect()
-        .await;
+    let mut updated: Vec<(AccountRecord, bool)> = Vec::with_capacity(targets.len());
+    for (idx, mut acc) in targets.into_iter().enumerate() {
+        if idx > 0 {
+            stagger_delay_ms(2000, 5000).await;
+        }
+        let prev_status = acc.tos_status.clone();
+        let prev_checked = acc.tos_checked_at;
+        let prev_tok = acc.access_token.clone();
+        let ok = crate::google_api::fetch_account_quota(&client, &mut acc)
+            .await
+            .is_ok();
+        let attempt_now = Utc::now().timestamp();
+        record_quota_attempt_outcome(&state, &acc.email, ok, attempt_now).await;
+        let dirty = ok || account_metadata_mutated(&prev_status, prev_checked, prev_tok.as_deref(), &acc);
+        updated.push((acc, dirty));
+    }
 
     let any_changed = updated.iter().any(|(_, d)| *d);
     if any_changed {
@@ -1054,21 +1131,24 @@ let gw_enabled = false;
     }
 }
 
-/// Trigger an asynchronous full-pool silent refresh when the main window becomes active/visible
-/// and cached pool data is older than `FOREGROUND_STALE_REFRESH_SECS` (5 minutes).
+/// Trigger an asynchronous hot-account refresh when the main window becomes active/visible
+/// and cached pool data is older than `FOREGROUND_STALE_REFRESH_SECS` (10 minutes).
 pub fn trigger_foreground_stale_refresh_if_needed(state: Arc<SharedState>) -> bool {
     let now = Utc::now().timestamp();
     let last = state.last_full_quota_refresh_at.load(Ordering::Relaxed);
     if last > 0 && now - last < FOREGROUND_STALE_REFRESH_SECS {
         return false;
     }
+    state
+        .last_full_quota_refresh_at
+        .store(now, Ordering::Relaxed);
     tauri::async_runtime::spawn(async move {
-        run_silent_tos_and_quota_check(state).await;
+        run_hot_quota_check(state).await;
     });
     true
 }
 
-/// Silently check TOS compliance (>6h, or >15m for `validation_required`) and refresh quota for stale accounts (>5m) or overdue resets.
+/// Silently check TOS compliance (>6h, or >15m for `validation_required`) and refresh quota for stale accounts (>9m) or overdue resets.
 /// Abnormal accounts are automatically sorted to the bottom and excluded from scheduling.
 pub async fn run_silent_tos_and_quota_check(state: Arc<SharedState>) {
     let Ok(_guard) = state.full_quota_refresh_lock.try_lock() else {
@@ -1076,46 +1156,93 @@ pub async fn run_silent_tos_and_quota_check(state: Arc<SharedState>) {
     };
     let client = crate::google_api::build_http_client();
     let now = Utc::now().timestamp();
-    let accounts = state.vault.lock().await.accounts.clone();
+    let (accounts, backoff_snap) = {
+        let v = state.vault.lock().await;
+        let b = state.quota_failure_backoff.lock().await.clone();
+        (v.accounts.clone(), b)
+    };
 
-    let updated: Vec<(AccountRecord, bool)> = stream::iter(accounts)
-        .map(|mut acc| {
-            let cli = client.clone();
-            async move {
-                if acc.disabled || acc.tos_status == "auth_expired" {
-                    return (acc, false);
-                }
-                let mut dirty = false;
-                let probe_interval = if acc.tos_status == "validation_required" {
-                    900 // 15 min fast recovery after user completes Google web verification
-                } else {
-                    21600 // 6h routine compliance check
-                };
-                let needs_tos = acc.tos_status == "unknown"
-                    || acc
-                        .tos_checked_at
-                        .map(|t| now - t > probe_interval)
-                        .unwrap_or(true);
-                if needs_tos && crate::google_api::probe_account_tos(&cli, &mut acc).await.is_ok() {
-                    dirty = true;
-                }
-                if acc.is_schedulable() {
-                    let needs_quota = has_overdue_reset_window(&acc, now)
-                        || acc
-                            .quota
-                            .as_ref()
-                            .map(|q| now - q.updated_at > 290 || q.model_count == 0)
-                            .unwrap_or(true);
-                    if needs_quota && crate::google_api::fetch_account_quota(&cli, &mut acc).await.is_ok() {
-                        dirty = true;
-                    }
-                }
-                (acc, dirty)
+    let mut updated: Vec<(AccountRecord, bool)> = Vec::with_capacity(accounts.len());
+    let mut made_network_call = false;
+    for mut acc in accounts {
+        if acc.disabled
+            || acc.tos_status == "auth_expired"
+            || acc.tos_status == "tos_violation"
+        {
+            updated.push((acc, false));
+            continue;
+        }
+        let key = acc.email.trim().to_lowercase();
+        if backoff_snap
+            .get(&key)
+            .map(|(_, until)| now < *until)
+            .unwrap_or(false)
+        {
+            updated.push((acc, false));
+            continue;
+        }
+
+        let probe_interval = if acc.tos_status == "validation_required" {
+            900 // 15 min fast recovery after user completes Google web verification
+        } else {
+            21600 // 6h routine compliance check
+        };
+        let needs_tos = acc.tos_status == "unknown"
+            || acc
+                .tos_checked_at
+                .map(|t| now - t > probe_interval)
+                .unwrap_or(true);
+        let needs_quota = acc.is_schedulable()
+            && (has_overdue_reset_window(&acc, now)
+                || acc
+                    .quota
+                    .as_ref()
+                    .map(|q| now - q.updated_at > 540 || q.model_count == 0)
+                    .unwrap_or(true));
+
+        if !needs_tos && !needs_quota {
+            updated.push((acc, false));
+            continue;
+        }
+
+        if made_network_call {
+            stagger_delay_ms(2000, 5500).await;
+        }
+        made_network_call = true;
+
+        let prev_status = acc.tos_status.clone();
+        let prev_checked = acc.tos_checked_at;
+        let prev_tok = acc.access_token.clone();
+        let mut dirty = false;
+        let mut attempt_ok = true;
+
+        if needs_tos {
+            if crate::google_api::probe_account_tos(&client, &mut acc)
+                .await
+                .is_ok()
+            {
+                dirty = true;
+            } else {
+                attempt_ok = false;
             }
-        })
-        .buffer_unordered(8)
-        .collect()
-        .await;
+        }
+        if acc.is_schedulable() && needs_quota {
+            if crate::google_api::fetch_account_quota(&client, &mut acc)
+                .await
+                .is_ok()
+            {
+                dirty = true;
+            } else {
+                attempt_ok = false;
+            }
+        }
+
+        if account_metadata_mutated(&prev_status, prev_checked, prev_tok.as_deref(), &acc) {
+            dirty = true;
+        }
+        record_quota_attempt_outcome(&state, &acc.email, attempt_ok, Utc::now().timestamp()).await;
+        updated.push((acc, dirty));
+    }
 
     state
         .last_full_quota_refresh_at
@@ -1815,15 +1942,15 @@ pub async fn refresh_instances_cache_throttled(
 /// 2. Cross-window realtime sidebar session sync via `LoadTrajectory` every ~10s
 /// 3. Periodic official usage collection from `~/.gemini/antigravity/conversations/*.db`
 pub fn spawn_background_daemon(state: Arc<SharedState>) {
-    // 0. Hot/cold tiered startup refresh: full pool only when main window is open; hot accounts only in tray/headless mode
+    // 0. Hot-tier startup refresh: only refresh hot accounts with staggered pacing (idle standby accounts stay untouched)
     let state_boot = state.clone();
+    state.next_hot_quota_check_at.store(
+        Utc::now().timestamp() + next_jittered_hot_interval_secs(),
+        Ordering::Relaxed,
+    );
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        if state_boot.main_window_visible.load(Ordering::Relaxed) {
-            run_silent_tos_and_quota_check(state_boot).await;
-        } else {
-            run_hot_quota_check(state_boot).await;
-        }
+        run_hot_quota_check(state_boot).await;
     });
 
     tauri::async_runtime::spawn(async move {
@@ -1856,13 +1983,15 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
             tokio::time::sleep(std::time::Duration::from_secs(4)).await;
             tick += 1;
 
-            // Overdue reset-window watch & random staggered weekly (7d) warmup every ~32s
-            if tick % 8 == 0 {
+            // Overdue reset-window watch (~3m) & random staggered weekly (7d) warmup every ~32s
+            if tick % 45 == 0 {
                 let st = state.clone();
                 let att = overdue_refresh_attempts.clone();
                 tauri::async_runtime::spawn(async move {
                     refresh_overdue_reset_accounts(st, att).await;
                 });
+            }
+            if tick % 8 == 0 {
                 let st_w = state.clone();
                 tauri::async_runtime::spawn(async move {
                     tick_weekly_warmup_scheduler(&st_w).await;
@@ -1900,18 +2029,16 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
                 });
             }
 
-            // Hot/cold tiered 5-minute quota watch:
-            // - Tray/background mode: ONLY refresh hot accounts (0 network calls for idle/standby accounts)
-            // - Foreground visible window: refresh full pool when stale (>5m)
-            if tick % 75 == 0 {
+            // Jittered 12-18 minute hot-tier quota watch (zero automatic polling of idle standby accounts)
+            let now_loop = Utc::now().timestamp();
+            if now_loop >= state.next_hot_quota_check_at.load(Ordering::Relaxed) {
+                state
+                    .next_hot_quota_check_at
+                    .store(now_loop + next_jittered_hot_interval_secs(), Ordering::Relaxed);
                 let st = state.clone();
-                if st.main_window_visible.load(Ordering::Relaxed) {
-                    let _ = trigger_foreground_stale_refresh_if_needed(st);
-                } else {
-                    tauri::async_runtime::spawn(async move {
-                        run_hot_quota_check(st).await;
-                    });
-                }
+                tauri::async_runtime::spawn(async move {
+                    run_hot_quota_check(st).await;
+                });
             }
 
             // Periodic silent multi-device encrypted sync (1/3/5/15m configurable; silently skips if offline)
@@ -3217,5 +3344,52 @@ assert!(!hot.contains("gw@example.com"));
         // When gateway is globally disabled, gw-only account should NOT be hot
         let hot_no_gw = collect_hot_account_emails(&accounts, &insts, false, &fam, now);
         assert!(!hot_no_gw.contains("gw@example.com"));
+    }
+
+    #[test]
+    fn test_failure_backoff_curve_and_dirty_mutation_detection() {
+        assert_eq!(compute_failure_backoff_secs(0), 0);
+        assert_eq!(compute_failure_backoff_secs(1), 900);
+        assert_eq!(compute_failure_backoff_secs(2), 3600);
+        assert_eq!(compute_failure_backoff_secs(3), 14400);
+        assert_eq!(compute_failure_backoff_secs(4), 86400);
+        assert_eq!(compute_failure_backoff_secs(9), 86400);
+
+        let mut acc = AccountRecord {
+            email: "expired@example.com".to_string(),
+            label: None,
+            refresh_token: "1//dead".to_string(),
+            access_token: None,
+            id_token: None,
+            expiry: None,
+            project_id: None,
+            source: "test".to_string(),
+            disabled: false,
+            tos_status: "ok".to_string(),
+            tos_reason: None,
+            appeal_url: None,
+            tos_checked_at: Some(100),
+            quota: None,
+            totp_secret: None,
+            backup_codes: None,
+            added_at: 0,
+        };
+        assert!(!account_metadata_mutated("ok", Some(100), None, &acc));
+
+        // Simulate error branch marking account auth_expired
+        acc.tos_status = "auth_expired".to_string();
+        acc.tos_checked_at = Some(200);
+        assert!(account_metadata_mutated("ok", Some(100), None, &acc));
+    }
+
+    #[test]
+    fn test_next_jittered_hot_interval_bounds() {
+        let mut seen = HashSet::new();
+        for _ in 0..20 {
+            let secs = next_jittered_hot_interval_secs();
+            assert!((720..=1080).contains(&secs));
+            seen.insert(secs);
+        }
+        assert!(seen.len() >= 2, "hot interval should be jittered, not fixed");
     }
 }

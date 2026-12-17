@@ -1230,7 +1230,7 @@ pub async fn switch_slot_account_verified(
     exe_override: Option<&str>,
 ) -> Result<SwitchOutcome, String> {
     let client = google_api::build_http_client();
-    let access_token = google_api::ensure_access_token(&client, acc).await?;
+    let access_token = google_api::ensure_access_token_for_credential(&client, acc).await?;
     let payload = credential::build_antigravity_oauth_payload(acc, &access_token);
     let target_email = acc.email.trim().to_lowercase();
 
@@ -1905,7 +1905,7 @@ pub async fn prepare_cli_slot_account(
     extra_args: &[String],
 ) -> Result<CliSlotPreparation, String> {
     let client = google_api::build_http_client();
-    let access_token = google_api::ensure_access_token(&client, acc).await?;
+    let access_token = google_api::ensure_access_token_for_credential(&client, acc).await?;
     let payload = credential::build_antigravity_oauth_payload(acc, &access_token);
     let email = acc.email.trim().to_lowercase();
     let slot_id = requested_slot_id
@@ -2146,7 +2146,7 @@ pub async fn launch_new_slot(
 
     // Write account OAuth token before launch (both Desktop App & agy CLI paths)
     let client = google_api::build_http_client();
-    let access_token = google_api::ensure_access_token(&client, acc).await?;
+    let access_token = google_api::ensure_access_token_for_credential(&client, acc).await?;
     let payload = credential::build_antigravity_oauth_payload(acc, &access_token);
     credential::write_home_tokens_in_place(&slot_home, &payload)?;
 

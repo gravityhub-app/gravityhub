@@ -496,35 +496,47 @@ async fn save_json_export_file(filename: String, content: String) -> Result<Stri
 
 #[tauri::command]
 async fn refresh_all_quotas(state: State<'_, Arc<SharedState>>) -> Result<String, String> {
-    use futures_util::stream::{self, StreamExt};
     let client = google_api::build_http_client();
     let accounts = state.vault.lock().await.accounts.clone();
 
-    let results: Vec<(AccountRecord, Option<bool>, bool)> = stream::iter(accounts)
-        .map(|mut acc| {
-            let cli = client.clone();
-            async move {
-                if acc.disabled || acc.tos_status == "auth_expired" {
-                    return (acc, None, false);
-                }
-                let prev_status = acc.tos_status.clone();
-                let ok = google_api::fetch_account_quota(&cli, &mut acc).await.is_ok();
-                let mut recovered = false;
-                // 若此前处于需验证/未知状态且拉额度成功（说明 Token 有效），顺带发一次 1-token 真实探活：
-                // 用户网页验证完成后点「刷新配额」即可当场自动解除沉底，无需重登或等待 6 小时。
-                if ok && (prev_status == "validation_required" || prev_status == "unknown") {
-                    if let Ok(st) = google_api::probe_account_tos(&cli, &mut acc).await {
-                        if st == "ok" && prev_status == "validation_required" {
-                            recovered = true;
-                        }
-                    }
-                }
-                (acc, Some(ok), recovered)
-            }
-        })
-        .buffer_unordered(8)
-        .collect()
+    let mut results: Vec<(AccountRecord, Option<bool>, bool)> = Vec::with_capacity(accounts.len());
+    let mut made_network_call = false;
+    for mut acc in accounts {
+        if acc.disabled
+            || acc.tos_status == "auth_expired"
+            || acc.tos_status == "tos_violation"
+        {
+            results.push((acc, None, false));
+            continue;
+        }
+        if made_network_call {
+            daemon::stagger_delay_ms(600, 1500).await;
+        }
+        made_network_call = true;
+
+        let prev_status = acc.tos_status.clone();
+        let ok = google_api::fetch_account_quota(&client, &mut acc)
+            .await
+            .is_ok();
+        daemon::record_quota_attempt_outcome(
+            state.inner(),
+            &acc.email,
+            ok,
+            chrono::Utc::now().timestamp(),
+        )
         .await;
+        let mut recovered = false;
+        // 若此前处于需验证/未知状态且拉额度成功（说明 Token 有效），顺带发一次 1-token 真实探活：
+        // 用户网页验证完成后点「刷新配额」即可当场自动解除沉底，无需重登或等待 6 小时。
+        if ok && (prev_status == "validation_required" || prev_status == "unknown") {
+            if let Ok(st) = google_api::probe_account_tos(&client, &mut acc).await {
+                if st == "ok" && prev_status == "validation_required" {
+                    recovered = true;
+                }
+            }
+        }
+        results.push((acc, Some(ok), recovered));
+    }
 
     let mut ok_cnt = 0usize;
     let mut err_cnt = 0usize;
@@ -2005,9 +2017,9 @@ pub fn run() {
                 return;
             }
             match event {
-                WindowEvent::Focused(true) => {
+                WindowEvent::Focused(focused) => {
                     if let Some(st) = window.app_handle().try_state::<Arc<SharedState>>() {
-                        let vis = window.is_visible().unwrap_or(false);
+                        let vis = *focused && window.is_visible().unwrap_or(false);
                         st.main_window_visible.store(vis, Ordering::Relaxed);
                         if vis {
                             let _ = daemon::trigger_foreground_stale_refresh_if_needed(

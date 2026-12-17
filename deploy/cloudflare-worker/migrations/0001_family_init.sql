@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS family_usage_buckets (
 );
 
 CREATE INDEX IF NOT EXISTS idx_family_buckets_group_hour ON family_usage_buckets(group_id, hour_ts);
+CREATE INDEX IF NOT EXISTS idx_family_buckets_group_pool_hour ON family_usage_buckets(group_id, pool, hour_ts);
 
 CREATE TABLE IF NOT EXISTS family_quota_witnesses (
   group_id TEXT NOT NULL,

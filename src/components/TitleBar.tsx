@@ -19,7 +19,7 @@ import {
   Users,
 X,
 } from 'lucide-react';
-import { IS_GATEWAY_ENABLED, isTauriRuntime } from '../api';
+import { isTauriRuntime } from '../api';
 import type { NavTab, UpdateStatus } from '../types';
 
 interface TitleBarProps {
@@ -41,10 +41,6 @@ const NAV_ITEMS: { id: NavTab; label: string; icon: typeof Layers }[] = [
   { id: 'totp', label: '2FA 工具', icon: KeyRound },
   { id: 'settings', label: '设置', icon: Settings },
 ];
-
-const VISIBLE_NAV_ITEMS = IS_GATEWAY_ENABLED
-  ? NAV_ITEMS
-  : NAV_ITEMS.filter((item) => item.id !== ('gateway' as NavTab));
 
 export function TitleBar({
   activeTab,
@@ -103,7 +99,7 @@ export function TitleBar({
       </div>
 
       <nav className="titlebar-nav" aria-label="主导航">
-        {VISIBLE_NAV_ITEMS.map((item) => {
+        {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
           return (
             <button
@@ -124,7 +120,7 @@ export function TitleBar({
           const hasUpdate = Boolean(updateStatus?.has_update && updateStatus?.latest_version);
           const isUpdating =
             updateStatus?.state === 'downloading' || updateStatus?.state === 'installing';
-          const curVer = updateStatus?.current_version || '0.2.0';
+          const curVer = updateStatus?.current_version || '0.3.3';
           const tipTitle = isUpdating
             ? `正在更新 (${Math.round(updateStatus?.progress_pct || 0)}%)`
             : hasUpdate

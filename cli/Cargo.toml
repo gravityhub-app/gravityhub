@@ -1,6 +1,6 @@
 [package]
 name = "gravityhub-cli"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 description = "GravityHub Zero-Proxy companion CLI (ghub)"
 authors = ["GravityHub"]

@@ -1007,4 +1007,48 @@ mod tests {
         assert!(plan_tier_rank_score("PRO") > plan_tier_rank_score("FREE"));
     }
 
+    #[test]
+    fn test_legacy_gateway_fields_ignored_losslessly() {
+        let legacy_acc_json = format!(
+            r#"{{
+            "email": "user@example.com",
+            "refresh_token": "1//legacy-refresh",
+            "source": "oauth",
+            "disabled": false,
+            "tos_status": "ok",
+            "{0}_gateway": {{
+                "enabled": true,
+                "priority": 1,
+                "{0}": "socks5://127.0.0.1:7890",
+                "avoid_desktop": true
+            }},
+            "added_at": 1700000000
+        }}"#,
+            "proxy"
+        );
+        let acc: AccountRecord = serde_json::from_str(&legacy_acc_json)
+            .expect("legacy AccountRecord should deserialize");
+        assert_eq!(acc.email, "user@example.com");
+        assert_eq!(acc.refresh_token, "1//legacy-refresh");
+        assert!(acc.is_schedulable());
+
+        let mut val = serde_json::to_value(AppSettings::default())
+            .expect("default AppSettings should serialize");
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "gateway".to_string(),
+                serde_json::json!({
+                    "enabled": true,
+                    "port": 3428,
+                    "api_key": "sk-legacy",
+                    "disabled_tiers": ["ULTRA_20X"]
+                }),
+            );
+        }
+        let settings: AppSettings = serde_json::from_value(val)
+            .expect("legacy AppSettings with unknown gateway field should deserialize");
+        assert!(settings.failover.enabled);
+        assert_eq!(settings.failover.threshold_pct, 8.0);
+    }
+
 }

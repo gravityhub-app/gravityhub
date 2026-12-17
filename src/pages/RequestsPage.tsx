@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Calendar, ListTree, Pause, Play, RefreshCw, Search, X, Zap } from 'lucide-react';
-import { api, IS_GATEWAY_ENABLED } from '../api';
+import { api } from '../api';
 import type { RequestsJumpFilter, UsageRequestItem } from '../types';
 
 let cachedRequests: UsageRequestItem[] = [];
@@ -58,7 +58,6 @@ export function RequestsPage({
   );
   const [knownModels, setKnownModels] = useState<string[]>(() => cachedKnownModels);
   const [knownAccounts, setKnownAccounts] = useState<string[]>(() => cachedKnownAccounts);
-  const [sourceFilter, setSourceFilter] = useState<string>('');
   const [loading, setLoading] = useState(false);
   const [liveFollow, setLiveFollow] = useState(() => !externalFilter);
   const debounceRef = useRef<number | null>(null);
@@ -150,12 +149,11 @@ export function RequestsPage({
     day = dayFilter,
     acc = accountFilter,
     win = windowRange,
-    sf = sourceFilter,
   ) => {
     if (!silent) setLoading(true);
     try {
       const hasExtra = Boolean(day || acc || win?.startTs || win?.endTs);
-      const effectiveSearch = q.trim() || sf || undefined;
+      const effectiveSearch = q.trim() || undefined;
       const rows = await api.getUsageRequests(
         lim,
         mf || undefined,
@@ -169,7 +167,7 @@ export function RequestsPage({
             }
           : undefined,
       );
-      if (!q && !mf && !sf && !hasExtra) cachedRequests = rows;
+      if (!q && !mf && !hasExtra) cachedRequests = rows;
       setItems(rows);
     } finally {
       if (!silent) setLoading(false);
@@ -181,45 +179,35 @@ export function RequestsPage({
       search,
       modelFilter,
       limit,
-      !dayFilter && !accountFilter && !windowRange && !sourceFilter && cachedRequests.length > 0,
+      !dayFilter && !accountFilter && !windowRange && cachedRequests.length > 0,
       dayFilter,
       accountFilter,
       windowRange,
-      sourceFilter,
     );
-  }, [modelFilter, limit, dayFilter, accountFilter, windowRange, sourceFilter]);
+  }, [modelFilter, limit, dayFilter, accountFilter, windowRange]);
 
   useEffect(() => {
     if (!liveFollow) return;
     const timer = window.setInterval(() => {
-      load(search, modelFilter, limit, true, dayFilter, accountFilter, windowRange, sourceFilter);
+      load(search, modelFilter, limit, true, dayFilter, accountFilter, windowRange);
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [liveFollow, search, modelFilter, limit, dayFilter, accountFilter, windowRange, sourceFilter]);
+  }, [liveFollow, search, modelFilter, limit, dayFilter, accountFilter, windowRange]);
 
   const handleSearchChange = (val: string) => {
     setSearch(val);
     if (debounceRef.current) window.clearTimeout(debounceRef.current);
     debounceRef.current = window.setTimeout(() => {
-      load(val, modelFilter, limit, true, dayFilter, accountFilter, windowRange, sourceFilter);
+      load(val, modelFilter, limit, true, dayFilter, accountFilter, windowRange);
     }, 220);
   };
 
-  const visibleItems = useMemo(() => {
-    if (!sourceFilter) return items;
-    const target = sourceFilter.toLowerCase();
-    return items.filter((r) => {
-      const src = (r.source || 'antigravity').toLowerCase();
-      return target === 'antigravity' ? src !== 'gateway' : src === target;
-    });
-  }, [items, sourceFilter]);
-
-  const hasScopedFilter = Boolean(dayFilter || accountFilter || windowRange || sourceFilter);
+  const visibleItems = items;
+  const hasScopedFilter = Boolean(dayFilter || accountFilter || windowRange);
 
   const clearScopedFilters = () => {
     setDayFilter('');
     setAccountFilter('');
-    setSourceFilter('');
     setWindowRange(null);
     onClearExternalFilter?.();
   };
@@ -264,7 +252,7 @@ export function RequestsPage({
             type="button"
             className="btn btn-sm"
             disabled={loading}
-            onClick={() => load(search, modelFilter, limit, false, dayFilter, accountFilter, windowRange, sourceFilter)}
+            onClick={() => load(search, modelFilter, limit, false, dayFilter, accountFilter, windowRange)}
             title="立即刷新最新请求记录"
           >
             <RefreshCw size={12} className={loading ? 'spin-icon' : ''} />
@@ -321,18 +309,6 @@ export function RequestsPage({
               </option>
             ))}
           </select>
-          {IS_GATEWAY_ENABLED && (
-            <select
-              className="select"
-              value={sourceFilter}
-              title="按数据来源筛选"
-              onChange={(e) => setSourceFilter(e.target.value)}
-            >
-              <option value="">全部来源</option>
-              <option value="antigravity">本地会话</option>
-              <option value="gateway">API 网关</option>
-            </select>
-          )}
         </div>
       </div>
 
@@ -354,11 +330,6 @@ export function RequestsPage({
           {dayFilter && <span className="badge badge-info">自然日 {dayFilter}</span>}
           {windowRange?.label && <span className="badge badge-info">{windowRange.label}</span>}
           {accountFilter && <span className="badge badge-ok">账号 {accountFilter}</span>}
-          {sourceFilter && (
-            <span className="badge badge-neutral">
-              来源 {sourceFilter === 'gateway' ? 'API 网关' : '本地会话'}
-            </span>
-          )}
           <button
             type="button"
             className="btn btn-sm"
@@ -408,22 +379,15 @@ export function RequestsPage({
                       : 'var(--status-warn)';
                 const effort = (r.reasoning_effort || '').trim();
                 const tps = r.tokens_per_sec ?? 0;
-                const isGateway = (r.source || '').toLowerCase() === 'gateway';
                 return (
                   <tr key={r.event_key}>
                     <td style={{ color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>{fmtTime(r.ts)}</td>
                     <td style={{ whiteSpace: 'nowrap' }}>
                       <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                         <span className="badge badge-neutral">{r.model}</span>
-                        {isGateway ? (
-                          <span className="badge badge-info" style={{ fontSize: 10, padding: '1px 6px' }}>
-                            网关
-                          </span>
-                        ) : (
-                          <span className="badge badge-neutral" style={{ fontSize: 10, padding: '1px 6px' }}>
-                            本地
-                          </span>
-                        )}
+                        <span className="badge badge-neutral" style={{ fontSize: 10, padding: '1px 6px' }}>
+                          {(r.source || '').toLowerCase() === 'gateway' ? '历史网关' : '本地'}
+                        </span>
                       </div>
                     </td>
                     <td style={{ whiteSpace: 'nowrap' }}>
