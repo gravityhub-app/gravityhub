@@ -312,10 +312,12 @@ async function sendWebhookAlert(webhookUrl, title, text, meta = {}) {
 /* ==================== Part 3: Family Group D1 Governance Engine ==================== */
 
 let _familySchemaEnsured = false;
+let _familySchemaPromise = null;
 
-const AUTH_CACHE_TTL = 60;
-const BOARD_CACHE_TTL = 45;
-const REPORT_THROTTLE_SECS = 60;
+const AUTH_CACHE_TTL = 300;
+const BOARD_CACHE_TTL = 120;
+const REPORT_THROTTLE_SECS = 180;
+const LEGACY_REPORT_THROTTLE_SECS = 600;
 const MAX_AUTH_CACHE_ENTRIES = 256;
 const MAX_BOARD_CACHE_ENTRIES = 256;
 const MAX_REPORT_CACHE_ENTRIES = 512;
@@ -323,6 +325,49 @@ const MAX_REPORT_CACHE_ENTRIES = 512;
 const _authMemberCache = new Map();
 const _boardCache = new Map();
 const _reportThrottleCache = new Map();
+const _reportBurstTracker = new Map();
+const _inFlightReports = new Map();
+
+function isLegacyBuggyClientVersion(ver) {
+  const s = String(ver || '').trim().replace(/^v/i, '');
+  if (!s) return true;
+  const m = s.match(/^(\d+)\.(\d+)\.(\d+)/);
+  if (!m) return true;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const patch = Number(m[3]);
+  if (major !== 0) return false;
+  if (minor < 3) return true;
+  if (minor === 3 && patch < 1) return true;
+  return false;
+}
+
+function isD1QuotaError(err) {
+  const msg = String(err?.message || err || '').toLowerCase();
+  if (!msg) return false;
+  if (
+    msg.includes('7500') ||
+    msg.includes('exceeded d1') ||
+    msg.includes('row read limit') ||
+    msg.includes('row written limit')
+  ) {
+    return true;
+  }
+  return msg.includes('daily') && msg.includes('limit');
+}
+
+function recordAndCheckReportBurst(key, now = nowSec()) {
+  evictMapIfNeeded(_reportBurstTracker, MAX_REPORT_CACHE_ENTRIES);
+  const entry = _reportBurstTracker.get(key) || { hits: [], cooldownUntil: 0 };
+  const recentHits = entry.hits.filter((t) => now - t < 60);
+  recentHits.push(now);
+  let cooldownUntil = entry.cooldownUntil > now ? entry.cooldownUntil : 0;
+  if (recentHits.length >= 6) {
+    cooldownUntil = now + LEGACY_REPORT_THROTTLE_SECS;
+  }
+  _reportBurstTracker.set(key, { hits: recentHits, cooldownUntil });
+  return cooldownUntil > now;
+}
 
 function evictMapIfNeeded(map, maxEntries) {
   while (map.size >= maxEntries) {
@@ -367,28 +412,42 @@ function invalidateGroupCaches(groupId, { clearAuth = false, clearThrottle = fal
 
 export function __resetFamilyCachesForTests() {
   _familySchemaEnsured = false;
+  _familySchemaPromise = null;
   _authMemberCache.clear();
   _boardCache.clear();
   _reportThrottleCache.clear();
+  _reportBurstTracker.clear();
+  _inFlightReports.clear();
 }
 
 async function ensureFamilySchema(db) {
   if (_familySchemaEnsured) return;
-  // Idempotent lightweight safeguard so freshly bound empty D1 works immediately even if user forgot migration.
-  const stmts = [
-    `CREATE TABLE IF NOT EXISTS family_groups (id TEXT PRIMARY KEY, name TEXT NOT NULL, manager_name TEXT NOT NULL, manager_email_masked TEXT NOT NULL DEFAULT '', plan_tier TEXT NOT NULL DEFAULT '', rules_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
-    `CREATE TABLE IF NOT EXISTS family_members (id TEXT PRIMARY KEY, group_id TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'member', display_name TEXT NOT NULL, email_hash TEXT NOT NULL DEFAULT '', email_masked TEXT NOT NULL DEFAULT '', gemini_share_pct REAL NOT NULL DEFAULT 20.0, claude_share_pct REAL NOT NULL DEFAULT 20.0, status TEXT NOT NULL DEFAULT 'pending_invite', manual_lock_pools TEXT NOT NULL DEFAULT '[]', token_hash TEXT NOT NULL DEFAULT '', joined_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
-    `CREATE TABLE IF NOT EXISTS family_invites (code_hash TEXT PRIMARY KEY, group_id TEXT NOT NULL, member_id TEXT NOT NULL, expected_email_hash TEXT NOT NULL DEFAULT '', pending_join INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL, used_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`,
-    `CREATE TABLE IF NOT EXISTS family_devices (group_id TEXT NOT NULL, member_id TEXT NOT NULL, device_id TEXT NOT NULL, device_name TEXT NOT NULL DEFAULT '', platform TEXT NOT NULL DEFAULT '', app_version TEXT NOT NULL DEFAULT '', active_state TEXT NOT NULL DEFAULT 'verified', last_heartbeat_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (group_id, member_id, device_id))`,
-    `CREATE TABLE IF NOT EXISTS family_usage_buckets (group_id TEXT NOT NULL, member_id TEXT NOT NULL, device_id TEXT NOT NULL, hour_ts INTEGER NOT NULL, model TEXT NOT NULL, pool TEXT NOT NULL DEFAULT 'gemini', requests INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0.0, updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (group_id, member_id, device_id, hour_ts, model))`,
-    `CREATE TABLE IF NOT EXISTS family_quota_witnesses (group_id TEXT NOT NULL, member_id TEXT NOT NULL, pool_key TEXT NOT NULL, remaining_pct REAL NOT NULL, reset_at INTEGER NOT NULL DEFAULT 0, plan_tier TEXT NOT NULL DEFAULT '', observed_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (group_id, member_id, pool_key))`,
-    `CREATE TABLE IF NOT EXISTS family_pool_watermarks (group_id TEXT NOT NULL, pool TEXT NOT NULL, last_remaining_pct REAL NOT NULL, last_reset_at INTEGER NOT NULL DEFAULT 0, last_reported_usd REAL NOT NULL DEFAULT 0.0, last_reported_tokens INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (group_id, pool))`,
-    `CREATE TABLE IF NOT EXISTS family_drop_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, group_id TEXT NOT NULL, pool TEXT NOT NULL, drop_pct REAL NOT NULL, remaining_pct REAL NOT NULL, reported_usd REAL NOT NULL, expected_floor_usd REAL NOT NULL, member_states_json TEXT NOT NULL DEFAULT '[]', detected_at INTEGER NOT NULL)`,
-    `CREATE TABLE IF NOT EXISTS family_solo_samples (id INTEGER PRIMARY KEY AUTOINCREMENT, group_id TEXT NOT NULL, member_id TEXT NOT NULL, pool TEXT NOT NULL, drop_pct REAL NOT NULL, reported_usd REAL NOT NULL, reported_tokens INTEGER NOT NULL, usd_per_pct REAL NOT NULL, tokens_per_pct REAL NOT NULL, detected_at INTEGER NOT NULL)`,
-    `CREATE TABLE IF NOT EXISTS family_audit_events (id INTEGER PRIMARY KEY AUTOINCREMENT, group_id TEXT NOT NULL, member_id TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, severity TEXT NOT NULL DEFAULT 'info', summary TEXT NOT NULL, detail_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL)`,
-  ];
-  await db.batch(stmts.map((s) => db.prepare(s)));
-  _familySchemaEnsured = true;
+  if (_familySchemaPromise) {
+    await _familySchemaPromise;
+    return;
+  }
+  _familySchemaPromise = (async () => {
+    // Idempotent lightweight safeguard so freshly bound empty D1 works immediately even if user forgot migration.
+    const stmts = [
+      `CREATE TABLE IF NOT EXISTS family_groups (id TEXT PRIMARY KEY, name TEXT NOT NULL, manager_name TEXT NOT NULL, manager_email_masked TEXT NOT NULL DEFAULT '', plan_tier TEXT NOT NULL DEFAULT '', rules_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
+      `CREATE TABLE IF NOT EXISTS family_members (id TEXT PRIMARY KEY, group_id TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'member', display_name TEXT NOT NULL, email_hash TEXT NOT NULL DEFAULT '', email_masked TEXT NOT NULL DEFAULT '', gemini_share_pct REAL NOT NULL DEFAULT 20.0, claude_share_pct REAL NOT NULL DEFAULT 20.0, status TEXT NOT NULL DEFAULT 'pending_invite', manual_lock_pools TEXT NOT NULL DEFAULT '[]', token_hash TEXT NOT NULL DEFAULT '', joined_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
+      `CREATE TABLE IF NOT EXISTS family_invites (code_hash TEXT PRIMARY KEY, group_id TEXT NOT NULL, member_id TEXT NOT NULL, expected_email_hash TEXT NOT NULL DEFAULT '', pending_join INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL, used_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`,
+      `CREATE TABLE IF NOT EXISTS family_devices (group_id TEXT NOT NULL, member_id TEXT NOT NULL, device_id TEXT NOT NULL, device_name TEXT NOT NULL DEFAULT '', platform TEXT NOT NULL DEFAULT '', app_version TEXT NOT NULL DEFAULT '', active_state TEXT NOT NULL DEFAULT 'verified', last_heartbeat_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (group_id, member_id, device_id))`,
+      `CREATE TABLE IF NOT EXISTS family_usage_buckets (group_id TEXT NOT NULL, member_id TEXT NOT NULL, device_id TEXT NOT NULL, hour_ts INTEGER NOT NULL, model TEXT NOT NULL, pool TEXT NOT NULL DEFAULT 'gemini', requests INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0.0, updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (group_id, member_id, device_id, hour_ts, model))`,
+      `CREATE TABLE IF NOT EXISTS family_quota_witnesses (group_id TEXT NOT NULL, member_id TEXT NOT NULL, pool_key TEXT NOT NULL, remaining_pct REAL NOT NULL, reset_at INTEGER NOT NULL DEFAULT 0, plan_tier TEXT NOT NULL DEFAULT '', observed_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (group_id, member_id, pool_key))`,
+      `CREATE TABLE IF NOT EXISTS family_pool_watermarks (group_id TEXT NOT NULL, pool TEXT NOT NULL, last_remaining_pct REAL NOT NULL, last_reset_at INTEGER NOT NULL DEFAULT 0, last_reported_usd REAL NOT NULL DEFAULT 0.0, last_reported_tokens INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (group_id, pool))`,
+      `CREATE TABLE IF NOT EXISTS family_drop_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, group_id TEXT NOT NULL, pool TEXT NOT NULL, drop_pct REAL NOT NULL, remaining_pct REAL NOT NULL, reported_usd REAL NOT NULL, expected_floor_usd REAL NOT NULL, member_states_json TEXT NOT NULL DEFAULT '[]', detected_at INTEGER NOT NULL)`,
+      `CREATE TABLE IF NOT EXISTS family_solo_samples (id INTEGER PRIMARY KEY AUTOINCREMENT, group_id TEXT NOT NULL, member_id TEXT NOT NULL, pool TEXT NOT NULL, drop_pct REAL NOT NULL, reported_usd REAL NOT NULL, reported_tokens INTEGER NOT NULL, usd_per_pct REAL NOT NULL, tokens_per_pct REAL NOT NULL, detected_at INTEGER NOT NULL)`,
+      `CREATE TABLE IF NOT EXISTS family_audit_events (id INTEGER PRIMARY KEY AUTOINCREMENT, group_id TEXT NOT NULL, member_id TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, severity TEXT NOT NULL DEFAULT 'info', summary TEXT NOT NULL, detail_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL)`,
+    ];
+    await db.batch(stmts.map((s) => db.prepare(s)));
+    _familySchemaEnsured = true;
+  })();
+  try {
+    await _familySchemaPromise;
+  } finally {
+    _familySchemaPromise = null;
+  }
 }
 
 async function authenticateMember(request, db) {
@@ -1252,52 +1311,78 @@ async function handleFamilyRequest(request, env, parts, url) {
     const deviceId = String(body.device_id || '').trim().slice(0, 64);
     if (!deviceId) return jsonResp({ ok: false, error: '缺少 device_id' }, 400);
 
+    const appVersion = String(body.app_version || '').trim().slice(0, 24);
+    const isLegacy = isLegacyBuggyClientVersion(appVersion);
     const throttleKey = `${authMember.id}:${deviceId}`;
-    const throttledEntry = _reportThrottleCache.get(throttleKey);
-    if (throttledEntry && ts - throttledEntry.ts < REPORT_THROTTLE_SECS) {
+    const isBurst = recordAndCheckReportBurst(throttleKey, ts);
+    const effectiveThrottleSecs =
+      isLegacy || isBurst ? LEGACY_REPORT_THROTTLE_SECS : REPORT_THROTTLE_SECS;
+
+    const buildThrottledResp = (entry) => {
       const freshBoard = getCachedBoard(authMember.group_id, authMember.role, authMember.id, ts);
       return jsonResp({
-        ...throttledEntry.payload,
+        ...entry.payload,
         accepted_buckets: 0,
         throttled: true,
-        board: freshBoard || throttledEntry.payload.board || null,
+        throttle_secs: effectiveThrottleSecs,
+        upgrade_recommended: isLegacy,
+        board: freshBoard || entry.payload.board || null,
       });
+    };
+
+    const throttledEntry = _reportThrottleCache.get(throttleKey);
+    if (throttledEntry && ts - throttledEntry.ts < effectiveThrottleSecs) {
+      return buildThrottledResp(throttledEntry);
     }
 
-    const group = await db.prepare('SELECT * FROM family_groups WHERE id = ?').bind(authMember.group_id).first();
-    if (!group) return jsonResp({ ok: false, error: '家庭组不存在' }, 404);
-    const rules = parseRules(group.rules_json);
+    const pendingWork = _inFlightReports.get(throttleKey);
+    if (pendingWork) {
+      try {
+        await pendingWork;
+      } catch {
+        // Fall through if leader failed
+      }
+      const afterPendingEntry = _reportThrottleCache.get(throttleKey);
+      if (afterPendingEntry) {
+        return buildThrottledResp(afterPendingEntry);
+      }
+    }
 
-    const reportedEmailHash = String(body.email_hash || '').trim().toLowerCase();
-    const activeState = String(body.active_state || 'verified').slice(0, 24);
-    const emailMatches =
-      !authMember.email_hash || !reportedEmailHash || authMember.email_hash === reportedEmailHash;
+    const workPromise = (async () => {
+      const group = await db.prepare('SELECT * FROM family_groups WHERE id = ?').bind(authMember.group_id).first();
+      if (!group) return { status: 404, payload: { ok: false, error: '家庭组不存在' } };
+      const rules = parseRules(group.rules_json);
 
-    // 1. Update device heartbeat
-    await db
-      .prepare(
-        `INSERT INTO family_devices (group_id, member_id, device_id, device_name, platform, app_version, active_state, last_heartbeat_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(group_id, member_id, device_id) DO UPDATE SET
-           device_name = excluded.device_name,
-           platform = excluded.platform,
-           app_version = excluded.app_version,
-           active_state = excluded.active_state,
-           last_heartbeat_at = excluded.last_heartbeat_at,
-           updated_at = excluded.updated_at`,
-      )
-      .bind(
-        authMember.group_id,
-        authMember.id,
-        deviceId,
-        String(body.device_name || '').slice(0, 64),
-        String(body.platform || '').slice(0, 32),
-        String(body.app_version || '').slice(0, 24),
-        emailMatches ? activeState : 'other_account',
-        ts,
-        ts,
-      )
-      .run();
+      const reportedEmailHash = String(body.email_hash || '').trim().toLowerCase();
+      const activeState = String(body.active_state || 'verified').slice(0, 24);
+      const emailMatches =
+        !authMember.email_hash || !reportedEmailHash || authMember.email_hash === reportedEmailHash;
+
+      // 1. Update device heartbeat
+      await db
+        .prepare(
+          `INSERT INTO family_devices (group_id, member_id, device_id, device_name, platform, app_version, active_state, last_heartbeat_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(group_id, member_id, device_id) DO UPDATE SET
+             device_name = excluded.device_name,
+             platform = excluded.platform,
+             app_version = excluded.app_version,
+             active_state = excluded.active_state,
+             last_heartbeat_at = excluded.last_heartbeat_at,
+             updated_at = excluded.updated_at`,
+        )
+        .bind(
+          authMember.group_id,
+          authMember.id,
+          deviceId,
+          String(body.device_name || '').slice(0, 64),
+          String(body.platform || '').slice(0, 32),
+          appVersion,
+          emailMatches ? activeState : 'other_account',
+          ts,
+          ts,
+        )
+        .run();
 
     // 2. Ingest monotonic MAX() usage buckets (respecting joined_at time wall & verified email lock)
     // Pre-fetch existing buckets in a single query to skip unchanged history rows (0 D1 writes when unchanged).
@@ -1523,24 +1608,35 @@ async function handleFamilyRequest(request, env, parts, url) {
       }
     }
 
-    const respPayload = {
-      ok: true,
-      accepted_buckets: acceptedBuckets,
-      wipe_detected: wipeDetected,
-      email_matches: emailMatches,
-      lock_state: board?.my_lock_state || { locked_pools: [], reason: '' },
-      alignment: selfRow?.alignment || null,
-      board: board || null,
-    };
+      const respPayload = {
+        ok: true,
+        accepted_buckets: acceptedBuckets,
+        wipe_detected: wipeDetected,
+        email_matches: emailMatches,
+        lock_state: board?.my_lock_state || { locked_pools: [], reason: '' },
+        alignment: selfRow?.alignment || null,
+        board: board || null,
+      };
 
-    invalidateGroupCaches(authMember.group_id);
-    if (board) {
-      setCachedBoard(authMember.group_id, authMember.role, authMember.id, board, ts);
+      invalidateGroupCaches(authMember.group_id);
+      if (board) {
+        setCachedBoard(authMember.group_id, authMember.role, authMember.id, board, ts);
+      }
+      evictMapIfNeeded(_reportThrottleCache, MAX_REPORT_CACHE_ENTRIES);
+      _reportThrottleCache.set(throttleKey, { groupId: authMember.group_id, ts, payload: respPayload });
+
+      return { status: 200, payload: respPayload };
+    })();
+
+    _inFlightReports.set(throttleKey, workPromise);
+    try {
+      const result = await workPromise;
+      return jsonResp(result.payload, result.status);
+    } finally {
+      if (_inFlightReports.get(throttleKey) === workPromise) {
+        _inFlightReports.delete(throttleKey);
+      }
     }
-    evictMapIfNeeded(_reportThrottleCache, MAX_REPORT_CACHE_ENTRIES);
-    _reportThrottleCache.set(throttleKey, { groupId: authMember.group_id, ts, payload: respPayload });
-
-    return jsonResp(respPayload);
   }
 
   // Manager-only routes: /v1/family/groups/:gid/...
@@ -1773,6 +1869,7 @@ export default {
         ok: true,
         service: 'gravityhub-cloud-hub',
         protocol: 'GHS1+GHFAM1',
+        hardening: 'throttle-v2',
         capabilities: {
           relay_kv: Boolean(env.SYNC_KV),
           family_d1: Boolean(env.FAMILY_DB),
@@ -1780,15 +1877,31 @@ export default {
       });
     }
 
-    if (parts.length >= 3 && parts[0] === 'v1' && parts[1] === 'relay') {
-      return handleRelayRequest(request, env, parts);
-    }
+    try {
+      if (parts.length >= 3 && parts[0] === 'v1' && parts[1] === 'relay') {
+        return await handleRelayRequest(request, env, parts);
+      }
 
-    if (parts.length >= 3 && parts[0] === 'v1' && parts[1] === 'family') {
-      return handleFamilyRequest(request, env, parts, url);
-    }
+      if (parts.length >= 3 && parts[0] === 'v1' && parts[1] === 'family') {
+        return await handleFamilyRequest(request, env, parts, url);
+      }
 
-    return jsonResp({ ok: false, error: 'not found' }, 404);
+      return jsonResp({ ok: false, error: 'not found' }, 404);
+    } catch (err) {
+      if (isD1QuotaError(err)) {
+        return jsonResp(
+          {
+            ok: false,
+            code: 'D1_DAILY_LIMIT',
+            error:
+              'Cloudflare D1 免费版今日读写额度已达上限，将于 UTC 00:00（北京时间 08:00）自动恢复；请确保全部成员已升级至最新版 GravityHub。',
+          },
+          429,
+        );
+      }
+      console.error('[gravityhub-worker] unhandled error:', err);
+      return jsonResp({ ok: false, error: '服务端临时异常，请稍后重试' }, 500);
+    }
   },
 
   async scheduled(_event, env, ctx) {
