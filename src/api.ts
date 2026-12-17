@@ -13,6 +13,7 @@ DashboardSnapshot,
 LocalSyncInfo,
   MigrationResult,
   PasteImportReport,
+  ProxyTestResult,
 QuotaResetEventRecord,
   ResetCycleReport,
   SwitchEvent,
@@ -1204,6 +1205,41 @@ export const api = {
   async recheckAccount(email: string): Promise<string> {
     if (!isTauriRuntime()) return `预览模式：已完成 ${email} 状态复核`;
     return invoke<string>('recheck_account_status', { email });
+  },
+  async setAccountProxy(email: string, proxyUrl: string | null): Promise<string | null> {
+    if (!isTauriRuntime()) {
+      const cleaned = proxyUrl?.trim() || null;
+      if (cleaned && cleaned.toLowerCase() !== 'direct' && !/^(https?|socks5h?):\/\/[^/]+:\d+/i.test(cleaned)) {
+        throw new Error('代理 URL 格式无效（示例：http://127.0.0.1:7890 或 socks5h://127.0.0.1:1080 或 direct）');
+      }
+      return cleaned?.toLowerCase() === 'direct' ? 'direct' : cleaned;
+    }
+    return invoke<string | null>('set_account_proxy', { email, proxyUrl });
+  },
+  async testAccountProxy(proxyUrl: string | null): Promise<ProxyTestResult> {
+    if (!isTauriRuntime()) {
+      try {
+        const res = await fetch(`${GATEWAY_HTTP_CANDIDATES[0]}/api/proxy/test`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ proxy_url: proxyUrl }),
+        });
+        if (res.ok) return (await res.json()) as ProxyTestResult;
+      } catch {
+        // Fallback when local daemon does not yet expose /api/proxy/test
+      }
+      const mode = !proxyUrl?.trim() ? 'system' : proxyUrl.trim().toLowerCase() === 'direct' ? 'direct' : 'custom';
+      return {
+        ok: true,
+        proxy_mode: mode,
+        normalized_proxy: mode === 'system' ? null : proxyUrl?.trim() || null,
+        latency_ms: 42,
+        egress_ip: '203.0.113.10',
+        http_status: 200,
+        error: null,
+      };
+    }
+    return invoke<ProxyTestResult>('test_account_proxy', { proxyUrl });
   },
   async getAccountActionLink(
     email: string,

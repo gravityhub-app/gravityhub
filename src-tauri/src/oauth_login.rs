@@ -327,6 +327,7 @@ pub async fn login_google_account_via_browser() -> Result<AccountRecord, String>
         quota: None,
         totp_secret: None,
         backup_codes: None,
+        proxy_url: None,
         added_at: Utc::now().timestamp(),
     };
     let _ = crate::google_api::fetch_account_quota(&http, &mut rec).await;
@@ -476,6 +477,7 @@ pub async fn complete_oauth_from_callback_url(input: &str) -> Result<AccountReco
         quota: None,
         totp_secret: None,
         backup_codes: None,
+        proxy_url: None,
         added_at: Utc::now().timestamp(),
     };
     let _ = crate::google_api::fetch_account_quota(&client, &mut rec).await;
@@ -700,6 +702,7 @@ pub async fn verify_refresh_token_and_build_record(
         quota: None,
         totp_secret,
         backup_codes: None,
+        proxy_url: None,
         added_at: Utc::now().timestamp(),
     };
     let _ = crate::google_api::fetch_account_quota(client, &mut rec).await;

@@ -598,6 +598,7 @@ mod tests {
             totp_secret: None,
             backup_codes: None,
             project_id: None,
+            proxy_url: None,
             added_at: 0,
         };
         let pretty = credential::build_antigravity_oauth_payload(&acc, "ya29.sample");

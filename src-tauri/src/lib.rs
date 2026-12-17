@@ -80,6 +80,7 @@ fn build_account_views(
                 added_at: a.added_at,
                 active_in_slots: active_map.remove(&em).unwrap_or_default(),
                 sort_score: score_account_with_baseline(a, max_models),
+                proxy_url: a.proxy_url.clone(),
                 family_badge,
             }
         })
@@ -496,17 +497,16 @@ async fn save_json_export_file(filename: String, content: String) -> Result<Stri
 
 #[tauri::command]
 async fn refresh_all_quotas(state: State<'_, Arc<SharedState>>) -> Result<String, String> {
-    let client = google_api::build_http_client();
     let accounts = state.vault.lock().await.accounts.clone();
 
-    let mut results: Vec<(AccountRecord, Option<bool>, bool)> = Vec::with_capacity(accounts.len());
+    let mut results: Vec<(AccountRecord, Option<bool>)> = Vec::with_capacity(accounts.len());
     let mut made_network_call = false;
     for mut acc in accounts {
         if acc.disabled
             || acc.tos_status == "auth_expired"
             || acc.tos_status == "tos_violation"
         {
-            results.push((acc, None, false));
+            results.push((acc, None));
             continue;
         }
         if made_network_call {
@@ -514,10 +514,12 @@ async fn refresh_all_quotas(state: State<'_, Arc<SharedState>>) -> Result<String
         }
         made_network_call = true;
 
-        let prev_status = acc.tos_status.clone();
-        let ok = google_api::fetch_account_quota(&client, &mut acc)
-            .await
-            .is_ok();
+        let ok = match google_api::build_http_client_for_account(&acc) {
+            Ok(client) => google_api::fetch_account_quota(&client, &mut acc)
+                .await
+                .is_ok(),
+            Err(_) => false,
+        };
         daemon::record_quota_attempt_outcome(
             state.inner(),
             &acc.email,
@@ -525,31 +527,17 @@ async fn refresh_all_quotas(state: State<'_, Arc<SharedState>>) -> Result<String
             chrono::Utc::now().timestamp(),
         )
         .await;
-        let mut recovered = false;
-        // 若此前处于需验证/未知状态且拉额度成功（说明 Token 有效），顺带发一次 1-token 真实探活：
-        // 用户网页验证完成后点「刷新配额」即可当场自动解除沉底，无需重登或等待 6 小时。
-        if ok && (prev_status == "validation_required" || prev_status == "unknown") {
-            if let Ok(st) = google_api::probe_account_tos(&client, &mut acc).await {
-                if st == "ok" && prev_status == "validation_required" {
-                    recovered = true;
-                }
-            }
-        }
-        results.push((acc, Some(ok), recovered));
+        results.push((acc, Some(ok)));
     }
 
     let mut ok_cnt = 0usize;
     let mut err_cnt = 0usize;
-    let mut recovered_cnt = 0usize;
     let mut guard = state.vault.lock().await;
-    for (acc, res, recovered) in results {
+    for (acc, res) in results {
         match res {
             Some(true) => ok_cnt += 1,
             Some(false) => err_cnt += 1,
             None => {}
-        }
-        if recovered {
-            recovered_cnt += 1;
         }
         if let Some(slot) = guard.accounts.iter_mut().find(|a| a.email == acc.email) {
             *slot = acc;
@@ -563,13 +551,34 @@ async fn refresh_all_quotas(state: State<'_, Arc<SharedState>>) -> Result<String
         let _ = daemon::refresh_instances_cache(&st).await;
     });
 
-    if recovered_cnt > 0 {
-        Ok(format!(
-            "配额刷新完成：成功 {ok_cnt} 个，失败 {err_cnt} 个，已复核恢复 {recovered_cnt} 个"
-        ))
-    } else {
-        Ok(format!("配额刷新完成：成功 {ok_cnt} 个，失败 {err_cnt} 个"))
+    Ok(format!("配额刷新完成：成功 {ok_cnt} 个，失败 {err_cnt} 个"))
+}
+
+#[tauri::command]
+async fn set_account_proxy(
+    state: State<'_, Arc<SharedState>>,
+    email: String,
+    proxy_url: Option<String>,
+) -> Result<Option<String>, String> {
+    let target = email.trim().to_lowercase();
+    if target.is_empty() {
+        return Err("邮箱不能为空".to_string());
     }
+    let normalized = google_api::normalize_proxy_url(proxy_url.as_deref())?;
+    let mut guard = state.vault.lock().await;
+    let slot = guard
+        .accounts
+        .iter_mut()
+        .find(|a| a.email.trim().to_lowercase() == target)
+        .ok_or_else(|| format!("账号库中未找到 {target}"))?;
+    slot.proxy_url = normalized.clone();
+    vault::save_vault(&guard)?;
+    Ok(normalized)
+}
+
+#[tauri::command]
+async fn test_account_proxy(proxy_url: Option<String>) -> Result<models::ProxyTestResult, String> {
+    Ok(google_api::test_proxy_connectivity(proxy_url.as_deref()).await)
 }
 
 #[tauri::command]
@@ -607,25 +616,35 @@ async fn get_batch_action_links(
 
 #[tauri::command]
 async fn probe_all_tos(state: State<'_, Arc<SharedState>>) -> Result<String, String> {
-    let client = google_api::build_http_client();
     let mut accounts = state.vault.lock().await.accounts.clone();
     let mut banned = 0usize;
     let mut checked = 0usize;
-    for acc in &mut accounts {
-        if acc.disabled || acc.tos_status == "auth_expired" {
+    for (idx, acc) in accounts.iter_mut().enumerate() {
+        if acc.disabled || acc.tos_status == "auth_expired" || acc.tos_status == "tos_violation" {
             continue;
         }
-        if let Ok(st) = google_api::probe_account_tos(&client, acc).await {
+        if idx > 0 {
+            daemon::stagger_delay_ms(600, 1500).await;
+        }
+        let Ok(client) = google_api::build_http_client_for_account(acc) else {
+            continue;
+        };
+        if google_api::fetch_account_quota(&client, acc).await.is_ok() {
             checked += 1;
-            if st == "tos_violation" || st == "validation_required" || st == "auth_expired" {
-                banned += 1;
-            }
+        }
+        if acc.tos_status == "tos_violation"
+            || acc.tos_status == "validation_required"
+            || acc.tos_status == "auth_expired"
+        {
+            banned += 1;
         }
     }
     let mut guard = state.vault.lock().await;
     guard.accounts = accounts;
     vault::save_vault(&guard)?;
-    Ok(format!("TOS 真实探测完成：已检测 {checked} 个，异常 {banned} 个"))
+    Ok(format!(
+        "只读状态体检完成：已校验 {checked} 个，异常 {banned} 个（如需单号深度探测请点该账号「复核」）"
+    ))
 }
 
 #[tauri::command]
@@ -2053,6 +2072,8 @@ pub fn run() {
             remove_account,
             refresh_all_quotas,
             recheck_account_status,
+            set_account_proxy,
+            test_account_proxy,
             get_account_action_link,
             get_batch_action_links,
             probe_all_tos,

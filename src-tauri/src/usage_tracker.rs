@@ -4423,6 +4423,7 @@ mod tests {
             }),
             totp_secret: None,
             backup_codes: None,
+            proxy_url: None,
             added_at: 0,
         };
 

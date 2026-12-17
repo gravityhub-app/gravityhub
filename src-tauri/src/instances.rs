@@ -1061,6 +1061,73 @@ fn default_slot_cdp_port(slot_id: &str) -> u16 {
     9222u16.saturating_add(num)
 }
 
+fn proxy_url_has_credentials(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .map(|u| !u.username().is_empty() || u.password().is_some())
+        .unwrap_or_else(|_| url.contains('@'))
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct SlotProxyPlan {
+    pub env_set: Vec<(&'static str, String)>,
+    pub env_remove: Vec<&'static str>,
+    pub cli_arg: Option<String>,
+}
+
+pub(crate) fn build_slot_proxy_plan(proxy_url: Option<&str>) -> SlotProxyPlan {
+    let normalized = google_api::normalize_proxy_url(proxy_url).ok().flatten();
+    match normalized {
+        None => SlotProxyPlan::default(),
+        Some(ref mode) if mode == "direct" => SlotProxyPlan {
+            env_set: vec![
+                ("NO_PROXY", "*".to_string()),
+                ("no_proxy", "*".to_string()),
+            ],
+            env_remove: vec![
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+            ],
+            cli_arg: Some("--no-proxy-server".to_string()),
+        },
+        Some(url) => {
+            let cli_arg = if proxy_url_has_credentials(&url) {
+                None
+            } else {
+                Some(format!("--proxy-server={url}"))
+            };
+            SlotProxyPlan {
+                env_set: vec![
+                    ("HTTP_PROXY", url.clone()),
+                    ("HTTPS_PROXY", url.clone()),
+                    ("ALL_PROXY", url.clone()),
+                    ("http_proxy", url.clone()),
+                    ("https_proxy", url.clone()),
+                    ("all_proxy", url),
+                ],
+                env_remove: Vec::new(),
+                cli_arg,
+            }
+        }
+    }
+}
+
+pub(crate) fn apply_account_proxy_to_command(cmd: &mut Command, proxy_url: Option<&str>) {
+    let plan = build_slot_proxy_plan(proxy_url);
+    for key in plan.env_remove {
+        cmd.env_remove(key);
+    }
+    for (k, v) in plan.env_set {
+        cmd.env(k, v);
+    }
+    if let Some(arg) = plan.cli_arg {
+        cmd.arg(arg);
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn restart_slot_antigravity_app(
     slot_id: &str,
@@ -1069,6 +1136,7 @@ fn restart_slot_antigravity_app(
     cdp_port: u16,
     exe_override: Option<&str>,
     post_kill_payload: Option<&str>,
+    proxy_url: Option<&str>,
 ) -> Result<(), String> {
     const DETACHED_PROCESS: u32 = 0x00000008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
@@ -1113,16 +1181,17 @@ fn restart_slot_antigravity_app(
     let localappdata = std::env::var("LOCALAPPDATA")
         .unwrap_or_else(|_| real_home.join("AppData").join("Local").to_string_lossy().to_string());
 
-    Command::new(&exe)
-        .arg(format!("--user-data-dir={}", slot_user_data.to_string_lossy()))
+    let mut cmd = Command::new(&exe);
+    cmd.arg(format!("--user-data-dir={}", slot_user_data.to_string_lossy()))
         .arg(format!("--remote-debugging-port={cdp_port}"))
         .env("SSH_CONNECTION", "127.0.0.1 1 127.0.0.1 22")
         .env("USERPROFILE", &slot_home)
         .env("HOME", &slot_home)
         .env("APPDATA", appdata)
         .env("LOCALAPPDATA", localappdata)
-        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-        .spawn()
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    apply_account_proxy_to_command(&mut cmd, proxy_url);
+    cmd.spawn()
         .map_err(|e| format!("重新启动副窗 {slot_id} 失败: {e}"))?;
     Ok(())
 }
@@ -1135,6 +1204,7 @@ fn restart_slot_antigravity_app(
     cdp_port: u16,
     exe_override: Option<&str>,
     post_kill_payload: Option<&str>,
+    proxy_url: Option<&str>,
 ) -> Result<(), String> {
     let exe = exe_override
         .filter(|s| !s.trim().is_empty())
@@ -1184,12 +1254,13 @@ fn restart_slot_antigravity_app(
     if let Some(payload) = post_kill_payload {
         credential::write_home_tokens_in_place(&slot_home, payload)?;
     }
-    Command::new(&exe)
-        .arg(format!("--user-data-dir={}", slot_user_data.to_string_lossy()))
+    let mut cmd = Command::new(&exe);
+    cmd.arg(format!("--user-data-dir={}", slot_user_data.to_string_lossy()))
         .arg(format!("--remote-debugging-port={cdp_port}"))
         .env("SSH_CONNECTION", "127.0.0.1 1 127.0.0.1 22")
-        .env("HOME", &slot_home)
-        .spawn()
+        .env("HOME", &slot_home);
+    apply_account_proxy_to_command(&mut cmd, proxy_url);
+    cmd.spawn()
         .map_err(|e| format!("重新启动副窗 {slot_id} 失败: {e}"))?;
     Ok(())
 }
@@ -1202,6 +1273,7 @@ fn restart_slot_antigravity_app(
     _cdp_port: u16,
     _exe_override: Option<&str>,
     _post_kill_payload: Option<&str>,
+    _proxy_url: Option<&str>,
 ) -> Result<(), String> {
     Ok(())
 }
@@ -1229,7 +1301,7 @@ pub async fn switch_slot_account_verified(
     restart_window: bool,
     exe_override: Option<&str>,
 ) -> Result<SwitchOutcome, String> {
-    let client = google_api::build_http_client();
+    let client = google_api::build_http_client_for_account(acc)?;
     let access_token = google_api::ensure_access_token_for_credential(&client, acc).await?;
     let payload = credential::build_antigravity_oauth_payload(acc, &access_token);
     let target_email = acc.email.trim().to_lowercase();
@@ -1415,6 +1487,7 @@ pub async fn switch_slot_account_verified(
             let exe_owned = exe_override.map(|s| s.to_string());
             let ls_pids_owned = slot_ls_pids.clone();
             let payload_owned = payload.clone();
+            let proxy_owned = acc.proxy_url.clone();
             tokio::task::spawn_blocking(move || {
                 restart_slot_antigravity_app(
                     &slot_owned,
@@ -1423,6 +1496,7 @@ pub async fn switch_slot_account_verified(
                     cdp_port,
                     exe_owned.as_deref(),
                     Some(&payload_owned),
+                    proxy_owned.as_deref(),
                 )
             })
             .await
@@ -1797,8 +1871,16 @@ pub(crate) fn prepare_cli_slot_in(
     let token_path = slot_cli_dir.join("antigravity-oauth-token");
     let slot_home_str = slot_home.to_string_lossy().to_string();
     let clean_proxy = proxy
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.eq_ignore_ascii_case("direct") {
+                "direct".to_string()
+            } else {
+                s.to_string()
+            }
+        });
+    let is_direct_proxy = clean_proxy.as_deref() == Some("direct");
 
     let ssh_conn = "192.168.1.10 54321 192.168.1.1 22".to_string();
     let mut env: HashMap<String, String> = HashMap::new();
@@ -1824,7 +1906,9 @@ pub(crate) fn prepare_cli_slot_in(
         env.insert("APPDATA".to_string(), appdata);
         env.insert("LOCALAPPDATA".to_string(), localappdata);
     }
-    if let Some(ref p) = clean_proxy {
+    if is_direct_proxy {
+        env.insert("NO_PROXY".to_string(), "*".to_string());
+    } else if let Some(ref p) = clean_proxy {
         env.insert("HTTPS_PROXY".to_string(), p.clone());
         env.insert("HTTP_PROXY".to_string(), p.clone());
         env.insert("ALL_PROXY".to_string(), p.clone());
@@ -1836,7 +1920,9 @@ pub(crate) fn prepare_cli_slot_in(
         format!("$env:HOME={}", ps_single_quote(&slot_home_str)),
         format!("$env:SSH_CONNECTION={}", ps_single_quote(&ssh_conn)),
     ];
-    if let Some(ref p) = clean_proxy {
+    if is_direct_proxy {
+        ps_parts.push("$env:HTTPS_PROXY=''; $env:HTTP_PROXY=''; $env:ALL_PROXY=''; $env:NO_PROXY='*'".to_string());
+    } else if let Some(ref p) = clean_proxy {
         ps_parts.push(format!("$env:HTTPS_PROXY={}", ps_single_quote(p)));
         ps_parts.push(format!("$env:HTTP_PROXY={}", ps_single_quote(p)));
         ps_parts.push(format!("$env:ALL_PROXY={}", ps_single_quote(p)));
@@ -1858,7 +1944,9 @@ pub(crate) fn prepare_cli_slot_in(
         format!("HOME={}", sh_single_quote(&slot_home_str)),
         format!("SSH_CONNECTION={}", sh_single_quote(&ssh_conn)),
     ];
-    if let Some(ref p) = clean_proxy {
+    if is_direct_proxy {
+        sh_env.push("HTTPS_PROXY='' HTTP_PROXY='' ALL_PROXY='' NO_PROXY='*'".to_string());
+    } else if let Some(ref p) = clean_proxy {
         sh_env.push(format!("HTTPS_PROXY={}", sh_single_quote(p)));
         sh_env.push(format!("HTTP_PROXY={}", sh_single_quote(p)));
         sh_env.push(format!("ALL_PROXY={}", sh_single_quote(p)));
@@ -1893,8 +1981,10 @@ pub(crate) fn prepare_cli_slot_in(
 }
 
 
-fn account_bound_proxy(_acc: &AccountRecord) -> Option<String> {
-    None
+fn account_bound_proxy(acc: &AccountRecord) -> Option<String> {
+    acc.proxy_url
+        .as_deref()
+        .and_then(|s| google_api::normalize_proxy_url(Some(s)).ok().flatten())
 }
 
 pub async fn prepare_cli_slot_account(
@@ -1904,7 +1994,7 @@ pub async fn prepare_cli_slot_account(
     use_account_proxy: bool,
     extra_args: &[String],
 ) -> Result<CliSlotPreparation, String> {
-    let client = google_api::build_http_client();
+    let client = google_api::build_http_client_for_account(acc)?;
     let access_token = google_api::ensure_access_token_for_credential(&client, acc).await?;
     let payload = credential::build_antigravity_oauth_payload(acc, &access_token);
     let email = acc.email.trim().to_lowercase();
@@ -2145,7 +2235,7 @@ pub async fn launch_new_slot(
     let _ = std::fs::remove_file(paths::instances_root_dir().join(&slot_id).join(".pending_layout_sync"));
 
     // Write account OAuth token before launch (both Desktop App & agy CLI paths)
-    let client = google_api::build_http_client();
+    let client = google_api::build_http_client_for_account(acc)?;
     let access_token = google_api::ensure_access_token_for_credential(&client, acc).await?;
     let payload = credential::build_antigravity_oauth_payload(acc, &access_token);
     credential::write_home_tokens_in_place(&slot_home, &payload)?;
@@ -2171,6 +2261,7 @@ pub async fn launch_new_slot(
     {
         cmd.env("HOME", &slot_home);
     }
+    apply_account_proxy_to_command(&mut cmd, acc.proxy_url.as_deref());
 
     cmd.spawn()
         .map_err(|e| format!("启动副窗 {slot_id} 失败: {e}"))?;
@@ -2699,5 +2790,58 @@ mod tests {
         let m_inactive =
             append_agy_cli_sync_hint("切换成功".to_string(), &AgyCliSyncOutcome::Inactive);
         assert_eq!(m_inactive, "切换成功");
+    }
+
+    #[test]
+    fn test_slot_proxy_plan_and_cli_direct_isolation() {
+        // 1. None -> empty plan (inherit system proxy)
+        assert_eq!(build_slot_proxy_plan(None), SlotProxyPlan::default());
+
+        // 2. "direct" -> clear proxy envs, set NO_PROXY=*, add --no-proxy-server
+        let direct_plan = build_slot_proxy_plan(Some("direct"));
+        assert_eq!(direct_plan.cli_arg.as_deref(), Some("--no-proxy-server"));
+        assert!(direct_plan.env_set.iter().any(|(k, v)| *k == "NO_PROXY" && v == "*"));
+        assert!(direct_plan.env_remove.contains(&"HTTPS_PROXY"));
+
+        // 3. Unauthenticated proxy -> injects env + --proxy-server arg
+        let plain_plan = build_slot_proxy_plan(Some("http://127.0.0.1:7890"));
+        assert_eq!(
+            plain_plan.cli_arg.as_deref(),
+            Some("--proxy-server=http://127.0.0.1:7890")
+        );
+
+        // 4. Authenticated proxy -> injects env ONLY, omits --proxy-server to protect credentials from argv
+        let auth_plan = build_slot_proxy_plan(Some("socks5h://alice:s3cr3t@127.0.0.1:1080"));
+        assert!(auth_plan.cli_arg.is_none());
+        assert!(auth_plan
+            .env_set
+            .iter()
+            .any(|(k, v)| *k == "ALL_PROXY" && v == "socks5h://alice:s3cr3t@127.0.0.1:1080"));
+
+        // 5. CLI slot preparation supports "direct" cleanly
+        let tmp = std::env::temp_dir().join(format!(
+            "gravityhub_cli_direct_test_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let real_home = tmp.join("real_home");
+        let inst_root = tmp.join("instances");
+        std::fs::create_dir_all(&real_home).unwrap();
+        let prep = prepare_cli_slot_in(
+            &real_home,
+            &inst_root,
+            "direct-slot",
+            r#"{"token":{"access_token":"at","refresh_token":"rt"}}"#,
+            "bob@example.com",
+            Some("direct"),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(prep.proxy.as_deref(), Some("direct"));
+        assert_eq!(prep.env.get("NO_PROXY").map(String::as_str), Some("*"));
+        assert!(!prep.env.contains_key("HTTPS_PROXY"));
+        assert!(prep.shell_cmd_ps.contains("$env:NO_PROXY='*'"));
+        assert!(prep.shell_cmd_sh.contains("NO_PROXY='*'"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

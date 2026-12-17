@@ -86,7 +86,7 @@ async fn api_accounts(State(state): State<Arc<SharedState>>) -> Json<Value> {
             let key = a.email.trim().to_lowercase();
             let slot_meta = slot_by_email.get(&key);
             let score = daemon::score_account_with_baseline(a, max_models);
-let acc_proxy: Option<String> = None;
+let acc_proxy = a.proxy_url.clone();
             let item = json!({
                 "email": a.email,
                 "label": a.label,
@@ -109,6 +109,7 @@ let acc_proxy: Option<String> = None;
                 "model_families": a.quota.as_ref().map(|q| q.model_families.clone()).unwrap_or_default(),
                 "sort_score": (score * 10.0).round() / 10.0,
                 "proxy": acc_proxy,
+                "proxy_url": a.proxy_url,
                 "active_slot": slot_meta.map(|m| m.0.clone()),
                 "active_label": slot_meta.map(|m| m.1.clone()),
                 "is_active": slot_meta.is_some(),
@@ -783,6 +784,17 @@ struct RecheckAccountReq {
 }
 
 #[derive(serde::Deserialize)]
+struct SetAccountProxyReq {
+    email: String,
+    proxy_url: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct TestProxyReq {
+    proxy_url: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
 struct ActionLinkReq {
     email: String,
     #[serde(default)]
@@ -846,6 +858,58 @@ async fn api_recheck_account(
             })),
         ),
     }
+}
+
+async fn api_set_account_proxy(
+    State(state): State<Arc<SharedState>>,
+    Json(req): Json<SetAccountProxyReq>,
+) -> (StatusCode, Json<Value>) {
+    let target = req.email.trim().to_lowercase();
+    if target.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "邮箱不能为空" })),
+        );
+    }
+    let normalized = match crate::google_api::normalize_proxy_url(req.proxy_url.as_deref()) {
+        Ok(n) => n,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": err })),
+            );
+        }
+    };
+    let mut guard = state.vault.lock().await;
+    let Some(slot) = guard
+        .accounts
+        .iter_mut()
+        .find(|a| a.email.trim().to_lowercase() == target)
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": format!("账号库中未找到 {target}") })),
+        );
+    };
+    slot.proxy_url = normalized.clone();
+    if let Err(err) = vault::save_vault(&guard) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err })),
+        );
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "email": target,
+            "proxy_url": normalized,
+        })),
+    )
+}
+
+async fn api_test_proxy(Json(req): Json<TestProxyReq>) -> Json<crate::models::ProxyTestResult> {
+    Json(crate::google_api::test_proxy_connectivity(req.proxy_url.as_deref()).await)
 }
 
 async fn api_refresh_quotas(State(state): State<Arc<SharedState>>) -> Json<Value> {
@@ -1602,6 +1666,8 @@ pub fn spawn_http_bridge(state: Arc<SharedState>, app_handle: tauri::AppHandle, 
             )
             .route("/api/accounts", get(api_accounts))
             .route("/api/accounts/recheck", post(api_recheck_account))
+            .route("/api/accounts/proxy", post(api_set_account_proxy))
+            .route("/api/proxy/test", post(api_test_proxy))
             .route("/api/accounts/action_link", post(api_action_link))
             .route("/api/accounts/action_links_batch", post(api_action_links_batch))
             .route("/api/accounts/remove", post(api_remove_account))

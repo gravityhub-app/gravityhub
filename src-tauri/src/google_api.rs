@@ -1,4 +1,4 @@
-use crate::models::{AccountRecord, NamedQuotaPool, QuotaSnapshot, QuotaWindow};
+use crate::models::{AccountRecord, NamedQuotaPool, ProxyTestResult, QuotaSnapshot, QuotaWindow};
 use chrono::{Duration, Utc};
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -634,6 +634,35 @@ pub fn resolve_oauth_client_credentials() -> Result<(String, String), String> {
     )
 }
 
+/// Normalize an optional per-account proxy setting.
+/// - `None` or whitespace -> `Ok(None)` (inherit system proxy / network).
+/// - `"direct"` (case-insensitive) -> `Ok(Some("direct".to_string()))` (bypass system proxy).
+/// - `http://`, `https://`, `socks5://`, `socks5h://` (with optional `user:pass@`) -> validated canonical string.
+pub fn normalize_proxy_url(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.eq_ignore_ascii_case("direct") {
+        return Ok(Some("direct".to_string()));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("代理 URL 格式无效: {e}"))?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https" | "socks5" | "socks5h") {
+        return Err(format!(
+            "不支持的代理协议 `{scheme}`，仅支持 http://、https://、socks5://、socks5h:// 或 direct"
+        ));
+    }
+    let host = parsed.host_str().map(str::trim).unwrap_or("");
+    if host.is_empty() {
+        return Err("代理 URL 缺少有效主机名或 IP".to_string());
+    }
+    if parsed.port().is_none() {
+        return Err("代理 URL 必须包含端口号（例如 http://127.0.0.1:7890）".to_string());
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 pub fn build_http_client() -> Client {
     #[allow(unused_mut)]
     let mut builder = Client::builder().timeout(std::time::Duration::from_secs(20));
@@ -644,6 +673,138 @@ pub fn build_http_client() -> Client {
         }
     }
     builder.build().unwrap_or_else(|_| Client::new())
+}
+
+/// Build an isolated HTTP client for a specific proxy configuration (Fail-Closed).
+/// When an explicit `proxy_url` is invalid or fails to construct, this returns `Err`
+/// and MUST NEVER silently fall back to the default system network/IP.
+pub fn build_http_client_for_proxy(proxy_url: Option<&str>) -> Result<Client, String> {
+    match normalize_proxy_url(proxy_url)? {
+        None => Ok(build_http_client()),
+        Some(mode) if mode == "direct" => Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .map_err(|e| format!("构造直连 HTTP 客户端失败: {e}")),
+        Some(url) => {
+            let proxy = reqwest::Proxy::all(&url)
+                .map_err(|e| format!("无效的代理地址 ({e})"))?;
+            Client::builder()
+                .no_proxy()
+                .proxy(proxy)
+                .timeout(std::time::Duration::from_secs(20))
+                .build()
+                .map_err(|e| format!("构造代理 HTTP 客户端失败: {e}"))
+        }
+    }
+}
+
+pub fn build_http_client_for_account(acc: &AccountRecord) -> Result<Client, String> {
+    build_http_client_for_proxy(acc.proxy_url.as_deref())
+}
+
+/// Lightweight proxy egress connectivity test without touching Google OAuth or inference endpoints.
+pub async fn test_proxy_connectivity(proxy_url: Option<&str>) -> ProxyTestResult {
+    let normalized = match normalize_proxy_url(proxy_url) {
+        Ok(n) => n,
+        Err(e) => {
+            return ProxyTestResult {
+                ok: false,
+                proxy_mode: "custom".to_string(),
+                normalized_proxy: None,
+                latency_ms: 0,
+                egress_ip: None,
+                http_status: None,
+                error: Some(e),
+            };
+        }
+    };
+    let proxy_mode = match normalized.as_deref() {
+        None => "system".to_string(),
+        Some("direct") => "direct".to_string(),
+        Some(_) => "custom".to_string(),
+    };
+    let client = match build_http_client_for_proxy(normalized.as_deref()) {
+        Ok(c) => c,
+        Err(e) => {
+            return ProxyTestResult {
+                ok: false,
+                proxy_mode,
+                normalized_proxy: normalized,
+                latency_ms: 0,
+                egress_ip: None,
+                http_status: None,
+                error: Some(e),
+            };
+        }
+    };
+
+    let t0 = std::time::Instant::now();
+    // 1) Try lightweight IP echo endpoint first so the user can verify egress IP differentiation
+    match client
+        .get("https://api.ipify.org?format=json")
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            if resp.status().is_success() {
+                let ip = resp
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("ip").and_then(|x| x.as_str()).map(str::to_string));
+                if ip.is_some() {
+                    return ProxyTestResult {
+                        ok: true,
+                        proxy_mode,
+                        normalized_proxy: normalized,
+                        latency_ms: t0.elapsed().as_millis() as u64,
+                        egress_ip: ip,
+                        http_status: Some(status),
+                        error: None,
+                    };
+                }
+            }
+        }
+        Err(_) => {}
+    }
+
+    // 2) Fallback to gstatic generate_204 (strict Fail-Closed: propagates connection error directly)
+    match client
+        .get("https://www.gstatic.com/generate_204")
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let ok = resp.status().is_success() || status == 204;
+            ProxyTestResult {
+                ok,
+                proxy_mode,
+                normalized_proxy: normalized,
+                latency_ms: t0.elapsed().as_millis() as u64,
+                egress_ip: None,
+                http_status: Some(status),
+                error: if ok {
+                    None
+                } else {
+                    Some(format!("探测返回异常状态码 HTTP {status}"))
+                },
+            }
+        }
+        Err(e) => ProxyTestResult {
+            ok: false,
+            proxy_mode,
+            normalized_proxy: normalized,
+            latency_ms: t0.elapsed().as_millis() as u64,
+            egress_ip: None,
+            http_status: None,
+            error: Some(format!("代理连通失败（未回退默认网络）：{e}")),
+        },
+    }
 }
 
 pub async fn refresh_access_token(
@@ -2279,6 +2440,7 @@ mod tests {
             quota: None,
             totp_secret: None,
             backup_codes: None,
+            proxy_url: None,
             added_at: 0,
         };
         let client = Client::new();
@@ -2286,5 +2448,123 @@ mod tests {
             .await
             .expect("should reuse valid cached access_token even without id_token");
         assert_eq!(tok, "ya29.cached-token-ok");
+    }
+
+    #[test]
+    fn test_normalize_proxy_url_validation() {
+        assert_eq!(normalize_proxy_url(None).unwrap(), None);
+        assert_eq!(normalize_proxy_url(Some("   ")).unwrap(), None);
+        assert_eq!(
+            normalize_proxy_url(Some(" DIRECT ")).unwrap(),
+            Some("direct".to_string())
+        );
+        assert_eq!(
+            normalize_proxy_url(Some("http://127.0.0.1:7890")).unwrap(),
+            Some("http://127.0.0.1:7890".to_string())
+        );
+        assert_eq!(
+            normalize_proxy_url(Some("socks5h://u:p@127.0.0.1:1080")).unwrap(),
+            Some("socks5h://u:p@127.0.0.1:1080".to_string())
+        );
+        assert!(normalize_proxy_url(Some("ftp://127.0.0.1:21")).is_err());
+        assert!(normalize_proxy_url(Some("http://127.0.0.1")).is_err());
+        assert!(normalize_proxy_url(Some("not-a-proxy-url")).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_account_proxy_routing_isolation_and_fail_closed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_mock_http_server(tag: &'static str) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_c = hits.clone();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let h = hits_c.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let _ = sock.read(&mut buf).await;
+                        h.fetch_add(1, Ordering::SeqCst);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            tag.len(),
+                            tag
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            (addr, hits)
+        }
+
+        // Start Proxy A, Proxy B, and a direct target listener
+        let (proxy_a_addr, hits_a) = spawn_mock_http_server("proxy-a").await;
+        let (proxy_b_addr, hits_b) = spawn_mock_http_server("proxy-b").await;
+        let (direct_addr, hits_direct) = spawn_mock_http_server("direct-ok").await;
+
+        // Allocate a closed port for dead-proxy Fail-Closed verification
+        let dead_addr = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap()
+        };
+
+        // 1. Account A uses Proxy A; Account B uses Proxy B -> traffic strictly isolated
+        let client_a = build_http_client_for_proxy(Some(&format!("http://{proxy_a_addr}"))).unwrap();
+        let client_b = build_http_client_for_proxy(Some(&format!("http://{proxy_b_addr}"))).unwrap();
+
+        let body_a = client_a
+            .get("http://isolated.example.invalid/ping")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body_a, "proxy-a");
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+
+        let body_b = client_b
+            .get("http://isolated.example.invalid/ping")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body_b, "proxy-b");
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+
+        // 2. Account C configured with unreachable proxy -> Fail-Closed (error, zero leak to direct target)
+        let client_c = build_http_client_for_proxy(Some(&format!("http://{dead_addr}"))).unwrap();
+        let res_c = client_c
+            .get(format!("http://{direct_addr}/should-not-leak"))
+            .send()
+            .await;
+        assert!(res_c.is_err(), "broken proxy must fail closed without falling back");
+        assert_eq!(hits_direct.load(Ordering::SeqCst), 0);
+
+        // 3. Account D with empty/None proxy builds system-default client cleanly
+        assert!(build_http_client_for_proxy(None).is_ok());
+        assert!(build_http_client_for_proxy(Some("")).is_ok());
+
+        // 4. Account E with "direct" connects directly via .no_proxy() cleanly
+        let client_e = build_http_client_for_proxy(Some("direct")).unwrap();
+        let body_e = client_e
+            .get(format!("http://{direct_addr}/direct-check"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body_e, "direct-ok");
+        assert_eq!(hits_direct.load(Ordering::SeqCst), 1);
     }
 }

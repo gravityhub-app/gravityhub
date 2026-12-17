@@ -354,6 +354,9 @@ pub fn upsert_account(vault: &mut VaultData, rec: AccountRecord) {
         if rec.backup_codes.is_some() {
             existing.backup_codes = rec.backup_codes;
         }
+        if rec.proxy_url.is_some() {
+            existing.proxy_url = rec.proxy_url;
+        }
         if existing.source.is_empty() {
             existing.source = rec.source;
         }
@@ -420,6 +423,7 @@ fn extract_from_json_value(v: &serde_json::Value, source: &str) -> Vec<AccountRe
                     quota: None,
                     totp_secret: None,
                     backup_codes: None,
+                    proxy_url: None,
                     added_at: now,
                 });
             }
@@ -569,6 +573,7 @@ fn import_cockpit_encrypted_accounts(cdir: &Path) -> Vec<AccountRecord> {
                         quota: None,
                         totp_secret: None,
                         backup_codes: None,
+                        proxy_url: None,
                         added_at: now,
                     });
                 }
@@ -751,19 +756,17 @@ pub async fn migrate_from_legacy_sources_with_revive(
     let mut revived_emails: Vec<String> = Vec::new();
 
     if !tombstoned_candidates.is_empty() {
-        let client = crate::google_api::build_http_client();
         let probed: Vec<(AccountRecord, bool)> = stream::iter(tombstoned_candidates)
-            .map(|mut rec| {
-                let cli = client.clone();
-                async move {
-                    match crate::google_api::probe_account_tos(&cli, &mut rec).await {
-                        Ok(st) if st == "ok" => {
-                            rec.disabled = false;
-                            let _ = crate::google_api::fetch_account_quota(&cli, &mut rec).await;
-                            (rec, true)
-                        }
-                        _ => (rec, false),
+            .map(|mut rec| async move {
+                let Ok(cli) = crate::google_api::build_http_client_for_account(&rec) else {
+                    return (rec, false);
+                };
+                match crate::google_api::fetch_account_quota(&cli, &mut rec).await {
+                    Ok(_) if rec.is_schedulable() => {
+                        rec.disabled = false;
+                        (rec, true)
                     }
+                    _ => (rec, false),
                 }
             })
             .buffer_unordered(4)
@@ -783,7 +786,7 @@ pub async fn migrate_from_legacy_sources_with_revive(
 
     if revived > 0 {
         details.push(format!(
-            "已对曾移除账号执行实时探活，自动复原 {} 个可用账号：{}",
+            "已对曾移除账号执行只读配额体检，自动复原 {} 个可用账号：{}",
             revived,
             revived_emails.join(", ")
         ));
@@ -833,6 +836,7 @@ mod tests {
             quota: None,
             totp_secret: None,
             backup_codes: None,
+            proxy_url: None,
             added_at: 0,
         });
 
@@ -872,6 +876,7 @@ mod tests {
             quota: None,
             totp_secret: None,
             backup_codes: None,
+            proxy_url: None,
             added_at: added,
         };
 
@@ -916,6 +921,7 @@ mod tests {
             quota: None,
             totp_secret: None,
             backup_codes: None,
+            proxy_url: None,
             added_at: 0,
         };
         vault.accounts.push(mk("expired@example.com", "登录凭证已过期，需重新授权登录", None));
@@ -957,6 +963,7 @@ mod tests {
             quota: None,
             totp_secret: None,
             backup_codes: None,
+            proxy_url: None,
             added_at: 1_700_000_000,
         };
 

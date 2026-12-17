@@ -249,6 +249,8 @@ pub struct AccountRecord {
     #[serde(default)]
     pub backup_codes: Option<String>,
     #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
     pub added_at: i64,
 }
 
@@ -301,7 +303,20 @@ pub struct AccountView {
     pub active_in_slots: Vec<String>,
     pub sort_score: f64,
     #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
     pub family_badge: Option<AccountFamilyBadge>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxyTestResult {
+    pub ok: bool,
+    pub proxy_mode: String, // "system" | "direct" | "custom"
+    pub normalized_proxy: Option<String>,
+    pub latency_ms: u64,
+    pub egress_ip: Option<String>,
+    pub http_status: Option<u16>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

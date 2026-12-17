@@ -298,7 +298,9 @@ async fn run_primary_keyring_guard_tick(
             let Some(mut acc) = maybe_acc else {
                 return;
             };
-            let client = crate::google_api::build_http_client();
+            let Ok(client) = crate::google_api::build_http_client_for_account(&acc) else {
+                return;
+            };
             let Ok(access_token) = crate::google_api::ensure_access_token_for_credential(&client, &mut acc).await
             else {
                 return;
@@ -926,7 +928,6 @@ async fn refresh_overdue_reset_accounts(
     if candidates.is_empty() {
         return;
     }
-    let client = crate::google_api::build_http_client();
     let mut updated: Vec<(AccountRecord, bool)> = Vec::with_capacity(candidates.len());
     for (idx, mut acc) in candidates.into_iter().enumerate() {
         if idx > 0 {
@@ -935,9 +936,12 @@ async fn refresh_overdue_reset_accounts(
         let prev_status = acc.tos_status.clone();
         let prev_checked = acc.tos_checked_at;
         let prev_tok = acc.access_token.clone();
-        let ok = crate::google_api::fetch_account_quota(&client, &mut acc)
-            .await
-            .is_ok();
+        let ok = match crate::google_api::build_http_client_for_account(&acc) {
+            Ok(client) => crate::google_api::fetch_account_quota(&client, &mut acc)
+                .await
+                .is_ok(),
+            Err(_) => false,
+        };
         let attempt_now = Utc::now().timestamp();
         record_quota_attempt_outcome(&state, &acc.email, ok, attempt_now).await;
         let dirty = ok || account_metadata_mutated(&prev_status, prev_checked, prev_tok.as_deref(), &acc);
@@ -1092,7 +1096,6 @@ let gw_enabled = false;
         return;
     }
 
-    let client = crate::google_api::build_http_client();
     let mut updated: Vec<(AccountRecord, bool)> = Vec::with_capacity(targets.len());
     for (idx, mut acc) in targets.into_iter().enumerate() {
         if idx > 0 {
@@ -1101,9 +1104,12 @@ let gw_enabled = false;
         let prev_status = acc.tos_status.clone();
         let prev_checked = acc.tos_checked_at;
         let prev_tok = acc.access_token.clone();
-        let ok = crate::google_api::fetch_account_quota(&client, &mut acc)
-            .await
-            .is_ok();
+        let ok = match crate::google_api::build_http_client_for_account(&acc) {
+            Ok(client) => crate::google_api::fetch_account_quota(&client, &mut acc)
+                .await
+                .is_ok(),
+            Err(_) => false,
+        };
         let attempt_now = Utc::now().timestamp();
         record_quota_attempt_outcome(&state, &acc.email, ok, attempt_now).await;
         let dirty = ok || account_metadata_mutated(&prev_status, prev_checked, prev_tok.as_deref(), &acc);
@@ -1148,13 +1154,12 @@ pub fn trigger_foreground_stale_refresh_if_needed(state: Arc<SharedState>) -> bo
     true
 }
 
-/// Silently check TOS compliance (>6h, or >15m for `validation_required`) and refresh quota for stale accounts (>9m) or overdue resets.
+/// Silently refresh quota for stale schedulable accounts (>9m) or overdue resets (read-only; zero automatic `ping` probes).
 /// Abnormal accounts are automatically sorted to the bottom and excluded from scheduling.
 pub async fn run_silent_tos_and_quota_check(state: Arc<SharedState>) {
     let Ok(_guard) = state.full_quota_refresh_lock.try_lock() else {
         return;
     };
-    let client = crate::google_api::build_http_client();
     let now = Utc::now().timestamp();
     let (accounts, backoff_snap) = {
         let v = state.vault.lock().await;
@@ -1182,16 +1187,6 @@ pub async fn run_silent_tos_and_quota_check(state: Arc<SharedState>) {
             continue;
         }
 
-        let probe_interval = if acc.tos_status == "validation_required" {
-            900 // 15 min fast recovery after user completes Google web verification
-        } else {
-            21600 // 6h routine compliance check
-        };
-        let needs_tos = acc.tos_status == "unknown"
-            || acc
-                .tos_checked_at
-                .map(|t| now - t > probe_interval)
-                .unwrap_or(true);
         let needs_quota = acc.is_schedulable()
             && (has_overdue_reset_window(&acc, now)
                 || acc
@@ -1200,7 +1195,7 @@ pub async fn run_silent_tos_and_quota_check(state: Arc<SharedState>) {
                     .map(|q| now - q.updated_at > 540 || q.model_count == 0)
                     .unwrap_or(true));
 
-        if !needs_tos && !needs_quota {
+        if !needs_quota {
             updated.push((acc, false));
             continue;
         }
@@ -1216,23 +1211,18 @@ pub async fn run_silent_tos_and_quota_check(state: Arc<SharedState>) {
         let mut dirty = false;
         let mut attempt_ok = true;
 
-        if needs_tos {
-            if crate::google_api::probe_account_tos(&client, &mut acc)
-                .await
-                .is_ok()
-            {
-                dirty = true;
-            } else {
-                attempt_ok = false;
+        match crate::google_api::build_http_client_for_account(&acc) {
+            Ok(client) => {
+                if crate::google_api::fetch_account_quota(&client, &mut acc)
+                    .await
+                    .is_ok()
+                {
+                    dirty = true;
+                } else {
+                    attempt_ok = false;
+                }
             }
-        }
-        if acc.is_schedulable() && needs_quota {
-            if crate::google_api::fetch_account_quota(&client, &mut acc)
-                .await
-                .is_ok()
-            {
-                dirty = true;
-            } else {
+            Err(_) => {
                 attempt_ok = false;
             }
         }
@@ -1284,7 +1274,7 @@ pub async fn recheck_single_account(
             .ok_or_else(|| format!("账号库中未找到 {target}"))?
     };
 
-    let client = crate::google_api::build_http_client();
+    let client = crate::google_api::build_http_client_for_account(&acc)?;
     let probe_res = crate::google_api::probe_account_tos(&client, &mut acc).await;
 
     let status_out = match probe_res {
@@ -1748,7 +1738,7 @@ pub async fn run_single_weekly_warmup(
     let email_key = acc.email.trim().to_lowercase();
     state.warmup_cooldowns.lock().await.insert(email_key.clone(), now);
 
-    let client = crate::google_api::build_http_client();
+    let client = crate::google_api::build_http_client_for_account(&acc)?;
     let res = crate::google_api::warmup_account_weekly_window(&client, &mut acc).await;
 
     // Persist updated account quota / TOS status regardless of outcome
@@ -2291,19 +2281,37 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
 
                     // Gate 4b: Live Google double-check right before switching (fail-safe on network/EOF error)
                     let mut live_acc = cur_acc_cached.clone();
-                    let http_client = crate::google_api::build_http_client();
-                    let live_quota = match crate::google_api::fetch_account_quota(&http_client, &mut live_acc).await {
-                        Ok(snap) => {
-                            let mut guard = state.vault.lock().await;
-                            if let Some(slot_rec) = guard
-                                .accounts
-                                .iter_mut()
-                                .find(|a| a.email.trim().to_lowercase() == cur_email)
-                            {
-                                *slot_rec = live_acc.clone();
-                                let _ = vault::save_vault(&guard);
+                    let live_quota = match crate::google_api::build_http_client_for_account(&live_acc) {
+                        Ok(http_client) => {
+                            match crate::google_api::fetch_account_quota(&http_client, &mut live_acc).await {
+                                Ok(snap) => {
+                                    let mut guard = state.vault.lock().await;
+                                    if let Some(slot_rec) = guard
+                                        .accounts
+                                        .iter_mut()
+                                        .find(|a| a.email.trim().to_lowercase() == cur_email)
+                                    {
+                                        *slot_rec = live_acc.clone();
+                                        let _ = vault::save_vault(&guard);
+                                    }
+                                    snap
+                                }
+                                Err(e) => {
+                                    state.low_quota_strikes.lock().await.remove(&inst.slot_id);
+                                    record_throttled_blocked_audit(
+                                        &state,
+                                        &inst.slot_id,
+                                        &cur_email,
+                                        &cached_quota.plan_tier,
+                                        Some(cached_pct),
+                                        Some(eff_threshold),
+                                        "live_fetch_err",
+                                        format!("切前实时复核 Google 配额失败（Fail-Safe 取消切号）: {e}"),
+                                    )
+                                    .await;
+                                    continue;
+                                }
                             }
-                            snap
                         }
                         Err(e) => {
                             state.low_quota_strikes.lock().await.remove(&inst.slot_id);
@@ -2314,8 +2322,8 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
                                 &cached_quota.plan_tier,
                                 Some(cached_pct),
                                 Some(eff_threshold),
-                                "live_fetch_err",
-                                format!("切前实时复核 Google 配额失败（Fail-Safe 取消切号）: {e}"),
+                                "proxy_build_err",
+                                format!("账号代理构造失败（Fail-Closed 取消切号）: {e}"),
                             )
                             .await;
                             continue;
@@ -2547,8 +2555,11 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
                             .await
                             .ok()
                             .flatten();
-                            let http_client = crate::google_api::build_http_client();
-                            match crate::google_api::fetch_account_quota(&http_client, &mut live_acc).await {
+                            let live_res = match crate::google_api::build_http_client_for_account(&live_acc) {
+                                Ok(http_client) => crate::google_api::fetch_account_quota(&http_client, &mut live_acc).await,
+                                Err(e) => Err(e),
+                            };
+                            match live_res {
                                 Ok(live_quota) => {
                                     {
                                         let mut guard = state.vault.lock().await;
@@ -2830,6 +2841,7 @@ mod tests {
             }),
             totp_secret: None,
             backup_codes: None,
+            proxy_url: None,
             added_at: 1_700_000_000,
         }
     }
@@ -3182,6 +3194,7 @@ mod tests {
             quota: None,
             totp_secret: None,
             backup_codes: None,
+            proxy_url: None,
             added_at: 0,
         };
 
@@ -3307,6 +3320,7 @@ mod tests {
                 }),
                 totp_secret: None,
                 backup_codes: None,
+                proxy_url: None,
                 added_at: now,
             }
         };
@@ -3372,6 +3386,7 @@ assert!(!hot.contains("gw@example.com"));
             quota: None,
             totp_secret: None,
             backup_codes: None,
+            proxy_url: None,
             added_at: 0,
         };
         assert!(!account_metadata_mutated("ok", Some(100), None, &acc));

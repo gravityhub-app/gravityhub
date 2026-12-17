@@ -2,6 +2,14 @@
 
 All notable changes to GravityHub will be documented in this file.
 
+## [0.3.4] - 2026-12-17
+
+### Added & Improved
+- **Standard Per-Account `proxy_url` with Fail-Closed Isolation**: Added an optional `proxy_url` field (`http://`, `https://`, `socks5://`, `socks5h://`, or `direct` to bypass the system proxy) to `AccountRecord`. No third-party proxy tool lock-in—works out of the box with Clash, Sing-box, V2Ray, or residential proxy URLs.
+- **Strict Fail-Closed Guarantee & Slot Propagation**: If an explicit proxy is unreachable or invalid, requests fail closed immediately and never silently fall back to the default host IP. Configured proxies automatically propagate to isolated desktop sub-windows and `agy` CLI slots (credential-bearing URLs are injected via env vars only, never argv).
+- **Lightweight Proxy Egress Diagnostics & TcpListener Isolation Tests**: Added a lightweight non-OAuth connectivity & egress IP check modal plus automated `tokio::net::TcpListener` integration tests verifying strict 4-contract traffic isolation and Fail-Closed behavior.
+- **On-Demand Single-Account Recheck (Read-Only Background Polling)**: Removed automatic and batch 1-token inference probes (`probe_account_tos`) from background polling, batch quota refresh, and legacy revival paths; routine polling is strictly read-only, while single-account on-demand recheck remains available per card.
+
 ## [0.3.3] - 2026-12-17
 
 ### Removed & Simplified

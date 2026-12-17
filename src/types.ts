@@ -58,7 +58,18 @@ export interface AccountView {
   added_at: number;
   active_in_slots: string[];
   sort_score: number;
+  proxy_url?: string | null;
   family_badge?: AccountFamilyBadge | null;
+}
+
+export interface ProxyTestResult {
+  ok: boolean;
+  proxy_mode: 'system' | 'direct' | 'custom' | string;
+  normalized_proxy: string | null;
+  latency_ms: number;
+  egress_ip: string | null;
+  http_status: number | null;
+  error: string | null;
 }
 
 export interface Account2FA {

@@ -261,20 +261,20 @@ export function UserGuideModal({ onClose }: UserGuideModalProps) {
                   <div className="guide-risk-card is-warn">
                     <div className="guide-risk-head">
                       <span className="badge badge-warn">网络配置</span>
-                      <h4>保持系统代理出口一致性</h4>
+                      <h4>保持代理隔离与 Fail-Closed 边界</h4>
                     </div>
                     <p>
-                      本机开启系统级 TUN 代理时，桌面主窗与副窗（日常建议控制在 <strong>1～2 个窗口</strong>）统一走系统 TUN 即可，请勿同时混配应用层 HTTP 代理以免子进程路由分裂；建议选用稳定、受支持地区的自有网络节点，避免单次会话中途跨区切换。
+                      日常 80% 单机用户保持账号代理留空、全窗统一走系统 TUN 代理即可；若需按账号分流（支持 <code>http://</code>、<code>socks5h://</code>、<code>direct</code>），请在账号卡片配置标准代理 URL。开启独立代理后采用严格 Fail-Closed 策略，并同步透传至独立多开副窗与 <code>agy</code> CLI，绝不静默回退到本机默认 IP。
                     </p>
                   </div>
 
                   <div className="guide-risk-card is-warn">
                     <div className="guide-risk-head">
                       <span className="badge badge-warn">频率控制</span>
-                      <h4>避免高频手动刷新与固定周期预热</h4>
+                      <h4>后台只读巡检，按需单号复核</h4>
                     </div>
                     <p>
-                      后台已内置低频配额巡检与缓存策略，日常无需高频连点「刷新配额」。若在设置中开启「7 天周重置预热」，请保持随机错峰间隔并仅串行执行，避免短周期并发请求。
+                      后台巡检仅执行只读配额查询，绝不对闲置账号批量自动发送推理探活请求。当你需要核验单个账号真实状态或验证解锁结果时，可点击该账号卡片上的「复核」图标按需触发单次检查。
                     </p>
                   </div>
 

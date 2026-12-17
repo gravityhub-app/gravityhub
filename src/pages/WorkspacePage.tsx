@@ -9,6 +9,7 @@ import {
   Copy,
   ExternalLink,
   Focus,
+  Globe,
   History,
   KeyRound,
   LayoutGrid,
@@ -29,6 +30,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { AccountJsonModal } from '../components/AccountJsonModal';
+import { AccountProxyModal, formatProxyBadgeLabel } from '../components/AccountProxyModal';
 import { AddAccountModal } from '../components/AddAccountModal';
 import { computeModelCoverageBaseline, ModelCoverageBadge } from '../components/ModelCoverageBadge';
 import { isFreeTier, TierBadge } from '../components/TierBadge';
@@ -184,6 +186,7 @@ export function WorkspacePage({
     email: string;
   } | null>(null);
   const [confirmRemoveAccount, setConfirmRemoveAccount] = useState<AccountView | null>(null);
+  const [proxyModalAccount, setProxyModalAccount] = useState<AccountView | null>(null);
   const [showAddModal, setShowAddModal] = useState(false);
   const [jsonModalTarget, setJsonModalTarget] = useState<{ open: boolean; email: string | null }>({
     open: false,
@@ -1229,8 +1232,31 @@ export function WorkspacePage({
                     <div style={{ display: 'inline-flex', gap: 4 }}>
                       <button
                         type="button"
+                        className={`btn btn-sm ${acc.proxy_url ? 'btn-primary' : ''}`}
+                        style={{ padding: '0 6px' }}
+                        onClick={() => setProxyModalAccount(acc)}
+                        title={
+                          acc.proxy_url
+                            ? `独立代理: ${formatProxyBadgeLabel(acc.proxy_url)}（点击修改，Fail-Closed 防串线）`
+                            : '配置此账号的独立网络代理（默认跟随系统）'
+                        }
+                      >
+                        <Globe size={12} />
+                      </button>
+                      <button
+                        type="button"
                         className="btn btn-sm"
-                        style={{ padding: '0 7px' }}
+                        style={{ padding: '0 6px' }}
+                        disabled={busyAction !== null}
+                        onClick={() => onRecheckAccount(acc.email)}
+                        title="按需单次探活复核此账号可用状态"
+                      >
+                        <ShieldCheck size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        style={{ padding: '0 6px' }}
                         onClick={() => setJsonModalTarget({ open: true, email: acc.email })}
                         title="查看、复制或下载此账号 JSON"
                       >
@@ -1239,7 +1265,7 @@ export function WorkspacePage({
                       <button
                         type="button"
                         className={`btn btn-sm ${acc.has_totp ? 'btn-primary' : ''}`}
-                        style={{ padding: '0 7px' }}
+                        style={{ padding: '0 6px' }}
                         onClick={() => openTotpModal(acc.email)}
                         title={acc.has_totp ? '查看实时 2FA 验证码与备份码' : '配置并加密保存 2FA 密钥'}
                       >
@@ -1248,7 +1274,7 @@ export function WorkspacePage({
                       <button
                         type="button"
                         className="btn btn-sm btn-danger"
-                        style={{ padding: '0 7px' }}
+                        style={{ padding: '0 6px' }}
                         onClick={() => setConfirmRemoveAccount(acc)}
                         title="永久移除此账号"
                       >
@@ -1332,6 +1358,28 @@ export function WorkspacePage({
                       </td>
                       <td style={{ textAlign: 'right' }}>
                         <div style={{ display: 'inline-flex', gap: 6 }}>
+                          <button
+                            type="button"
+                            className={`btn btn-sm ${acc.proxy_url ? 'btn-primary' : ''}`}
+                            onClick={() => setProxyModalAccount(acc)}
+                            title={
+                              acc.proxy_url
+                                ? `独立代理: ${formatProxyBadgeLabel(acc.proxy_url)}`
+                                : '配置独立网络代理'
+                            }
+                          >
+                            <Globe size={12} />
+                            <span>{acc.proxy_url ? formatProxyBadgeLabel(acc.proxy_url) : '代理'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={busyAction !== null}
+                            onClick={() => onRecheckAccount(acc.email)}
+                            title="按需单次探活复核账号状态"
+                          >
+                            <ShieldCheck size={12} />
+                          </button>
                           <button
                             type="button"
                             className="btn btn-sm"
@@ -1952,6 +2000,18 @@ export function WorkspacePage({
             onRefreshQuotas();
           }}
           onClose={() => setTotpModal(null)}
+        />
+      )}
+      {/* Per-Account Proxy Modal */}
+      {proxyModalAccount && (
+        <AccountProxyModal
+          email={proxyModalAccount.email}
+          initialProxy={proxyModalAccount.proxy_url}
+          onSaved={async () => {
+            await onRefreshDashboard();
+          }}
+          onClose={() => setProxyModalAccount(null)}
+          onNotify={onNotify}
         />
       )}
     </div>
