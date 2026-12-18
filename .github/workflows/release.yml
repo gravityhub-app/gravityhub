@@ -95,7 +95,9 @@ jobs:
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
           $env:RUSTFLAGS = "--remap-path-prefix=${{ github.workspace }}=/src --remap-path-prefix=$($env:USERPROFILE)=/home/builder --remap-path-prefix=$cargoHome=/.cargo"
           npm run tauri build -- --bundles nsis
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --manifest-path cli/Cargo.toml --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Collect Windows artifacts & checksums
         shell: pwsh

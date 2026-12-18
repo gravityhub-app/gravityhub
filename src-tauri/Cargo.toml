@@ -17,6 +17,7 @@ required-features = ["gui"]
 [[bin]]
 name = "gravityhubd"
 path = "src/bin/gravityhubd.rs"
+required-features = ["headless"]
 
 [workspace]
 
