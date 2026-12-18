@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import {
   Activity,
   AlertTriangle,
@@ -25,7 +26,7 @@ import {
   UserPlus,
   Users,
 } from 'lucide-react';
-import { api } from '../api';
+import { api, isTauriRuntime } from '../api';
 import { ExternalLinkActions } from '../components/ExternalLinkActions';
 import type {
   AccountView,
@@ -223,6 +224,44 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
     return st;
   }, []);
 
+  const hydrateRulesFromBoard = useCallback(
+    (b: FamilyBoardResponse | null | undefined, gid: string, forceHydrateRules = false) => {
+      const shouldHydrateRules =
+        forceHydrateRules ||
+        hydratedRulesGroupRef.current !== gid ||
+        subTabRef.current !== 'manage';
+      if (b?.group?.rules && shouldHydrateRules) {
+        hydratedRulesGroupRef.current = gid;
+        setRulePolicy(b.group.rules.policy_mode || 'warn_only');
+        setRuleWarnPct(String(b.group.rules.warn_pct ?? 80));
+        setRuleBhPct(String(b.group.rules.blackhole_drop_pct ?? 5));
+        setRuleOfflineHrs(String(b.group.rules.offline_alert_hours ?? 24));
+        setRuleEndgame(Boolean(b.group.rules.endgame_reclaim_enabled));
+        setRuleEndgameHrs(String(b.group.rules.endgame_reclaim_hours ?? 24));
+        setRuleWebhook(b.group.rules.webhook_url || '');
+      }
+    },
+    [],
+  );
+
+  const loadCachedBoard = useCallback(
+    async (gid: string, forceHydrateRules = false): Promise<boolean> => {
+      if (!gid) return false;
+      try {
+        const b = await api.getCachedFamilyBoard(gid);
+        if (b && b.ok) {
+          setBoard(b);
+          hydrateRulesFromBoard(b, gid, forceHydrateRules);
+          return true;
+        }
+      } catch {
+        // Ignore local cache miss
+      }
+      return false;
+    },
+    [hydrateRulesFromBoard],
+  );
+
   const syncActiveBoard = useCallback(
     async (gid: string, silent = false, forceHydrateRules = false) => {
       if (!gid || syncingBoardRef.current) return;
@@ -231,20 +270,7 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
       try {
         const b = await api.syncFamilyGroup(gid);
         setBoard(b);
-        const shouldHydrateRules =
-          forceHydrateRules ||
-          hydratedRulesGroupRef.current !== gid ||
-          subTabRef.current !== 'manage';
-        if (b?.group?.rules && shouldHydrateRules) {
-          hydratedRulesGroupRef.current = gid;
-          setRulePolicy(b.group.rules.policy_mode || 'warn_only');
-          setRuleWarnPct(String(b.group.rules.warn_pct ?? 80));
-          setRuleBhPct(String(b.group.rules.blackhole_drop_pct ?? 5));
-          setRuleOfflineHrs(String(b.group.rules.offline_alert_hours ?? 24));
-          setRuleEndgame(Boolean(b.group.rules.endgame_reclaim_enabled));
-          setRuleEndgameHrs(String(b.group.rules.endgame_reclaim_hours ?? 24));
-          setRuleWebhook(b.group.rules.webhook_url || '');
-        }
+        hydrateRulesFromBoard(b, gid, forceHydrateRules);
         await loadLocal();
         await onRefreshDashboardRef.current();
         if (!silent) onNotifyRef.current('家庭组数据与共享池水位已同步');
@@ -255,19 +281,53 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
         setLoadingBoard(false);
       }
     },
-    [loadLocal],
+    [hydrateRulesFromBoard, loadLocal],
   );
 
   useEffect(() => {
     if (didInitialBootRef.current) return;
     didInitialBootRef.current = true;
-    loadLocal().then((st) => {
+    loadLocal().then(async (st) => {
       const firstId = st.groups[0]?.group_id;
       if (firstId) {
-        syncActiveBoard(firstId, true, true);
+        // 优先纯读本地磁盘/内存缓存（0 Cloudflare 请求）；仅首次未同步过才发起一次同步
+        const hasCache = await loadCachedBoard(firstId, true);
+        if (!hasCache) {
+          syncActiveBoard(firstId, true, true);
+        }
       }
     });
-  }, [loadLocal, syncActiveBoard]);
+  }, [loadCachedBoard, loadLocal, syncActiveBoard]);
+
+  // 停留在家庭组页面时：纯本地缓存 60s 静默刷新 + 监听后端同步推送事件（0 新增 Cloudflare 请求）
+  useEffect(() => {
+    if (!activeGroupId) return;
+    let unlisten: (() => void) | null = null;
+    if (isTauriRuntime()) {
+      listen<{ group_id?: string; board?: FamilyBoardResponse }>('family-board-updated', (event) => {
+        const p = event.payload;
+        if (p && p.group_id === activeGroupId && p.board) {
+          setBoard(p.board);
+          hydrateRulesFromBoard(p.board, activeGroupId, false);
+          void loadLocal();
+          void onRefreshDashboardRef.current();
+        }
+      })
+        .then((fn) => {
+          unlisten = fn;
+        })
+        .catch(() => {});
+    }
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      void loadLocal();
+      void loadCachedBoard(activeGroupId, false);
+    }, 60_000);
+    return () => {
+      window.clearInterval(timer);
+      if (unlisten) unlisten();
+    };
+  }, [activeGroupId, hydrateRulesFromBoard, loadCachedBoard, loadLocal]);
 
   const activeProfile = useMemo(
     () => localState?.groups.find((g) => g.group_id === activeGroupId) || null,
@@ -629,7 +689,9 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
                     onClick={() => {
                       setShowOnboarding(false);
                       setActiveGroupId(g.group_id);
-                      syncActiveBoard(g.group_id, true);
+                      void loadCachedBoard(g.group_id, true).then((has) => {
+                        if (!has) void syncActiveBoard(g.group_id, true);
+                      });
                     }}
                   >
                     {g.group_name} ({g.role === 'manager' ? '管理员' : '成员'})

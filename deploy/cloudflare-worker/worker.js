@@ -321,12 +321,14 @@ const LEGACY_REPORT_THROTTLE_SECS = 600;
 const MAX_AUTH_CACHE_ENTRIES = 256;
 const MAX_BOARD_CACHE_ENTRIES = 256;
 const MAX_REPORT_CACHE_ENTRIES = 512;
+const WIPE_DEDUP_SECS = 24 * 3600;
 
 const _authMemberCache = new Map();
 const _boardCache = new Map();
 const _reportThrottleCache = new Map();
 const _reportBurstTracker = new Map();
 const _inFlightReports = new Map();
+const _wipeDedupCache = new Map();
 
 function isLegacyBuggyClientVersion(ver) {
   const s = String(ver || '').trim().replace(/^v/i, '');
@@ -418,6 +420,7 @@ export function __resetFamilyCachesForTests() {
   _reportThrottleCache.clear();
   _reportBurstTracker.clear();
   _inFlightReports.clear();
+  _wipeDedupCache.clear();
 }
 
 async function ensureFamilySchema(db) {
@@ -1471,10 +1474,24 @@ async function handleFamilyRequest(request, env, parts, url) {
     }
 
     if (wipeDetected) {
-      const msg = `检测到成员 ${authMember.display_name}（设备 ${deviceId}）上报的小时桶数值低于云端高水位，已由服务端 MAX() 锁保护并拦截回退`;
-      await logAuditEvent(db, authMember.group_id, authMember.id, 'WIPE_ATTEMPT', 'high', msg, { device_id: deviceId });
-      if (rules.webhook_url && rules.webhook_events.includes('wipe_attempt')) {
-        await sendWebhookAlert(rules.webhook_url, `GravityHub 防篡改告警 · ${group.name}`, msg);
+      const wipeKey = `${authMember.group_id}:${authMember.id}:${deviceId}`;
+      const lastWipeTs = Number(_wipeDedupCache.get(wipeKey) || 0);
+      if (ts - lastWipeTs >= WIPE_DEDUP_SECS) {
+        const recentWipe = await db
+          .prepare(
+            'SELECT id FROM family_audit_events WHERE group_id = ? AND member_id = ? AND kind = ? AND created_at >= ? LIMIT 1',
+          )
+          .bind(authMember.group_id, authMember.id, 'WIPE_ATTEMPT', ts - WIPE_DEDUP_SECS)
+          .first();
+        evictMapIfNeeded(_wipeDedupCache, MAX_REPORT_CACHE_ENTRIES);
+        _wipeDedupCache.set(wipeKey, ts);
+        if (!recentWipe) {
+          const msg = `检测到成员 ${authMember.display_name}（设备 ${deviceId}）上报的小时桶数值低于云端高水位，已由服务端 MAX() 锁保护并拦截回退`;
+          await logAuditEvent(db, authMember.group_id, authMember.id, 'WIPE_ATTEMPT', 'high', msg, { device_id: deviceId });
+          if (rules.webhook_url && rules.webhook_events.includes('wipe_attempt')) {
+            await sendWebhookAlert(rules.webhook_url, `GravityHub 防篡改告警 · ${group.name}`, msg);
+          }
+        }
       }
     }
 

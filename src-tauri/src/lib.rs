@@ -1742,6 +1742,11 @@ async fn sync_family_group(
 }
 
 #[tauri::command]
+async fn get_family_board_cached(group_id: String) -> Option<serde_json::Value> {
+    family_sync::get_cached_board(&group_id)
+}
+
+#[tauri::command]
 async fn get_family_report_preview(
     state: State<'_, Arc<SharedState>>,
     group_id: String,
@@ -2111,6 +2116,7 @@ pub fn run() {
             preview_family_invite,
             join_family_group,
             sync_family_group,
+            get_family_board_cached,
             get_family_report_preview,
             create_family_invite,
             update_family_rules,

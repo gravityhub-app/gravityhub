@@ -1741,6 +1741,21 @@ async getUpdateStatus(): Promise<UpdateStatus> {
       15000,
     );
   },
+  async getCachedFamilyBoard(groupId: string): Promise<FamilyBoardResponse | null> {
+    if (isTauriRuntime()) {
+      return invoke<FamilyBoardResponse | null>('get_family_board_cached', { groupId });
+    }
+    try {
+      const resp = await gatewayHttpRequest<{ ok: boolean; board: FamilyBoardResponse | null }>(
+        `/api/family/board?group_id=${encodeURIComponent(groupId)}&cached_only=1`,
+        { method: 'GET' },
+        5000,
+      );
+      return resp.board ?? null;
+    } catch {
+      return buildPreviewFamilyBoard(groupId);
+    }
+  },
   async syncFamilyGroup(groupId: string): Promise<FamilyBoardResponse> {
     if (isTauriRuntime()) {
       return invoke<FamilyBoardResponse>('sync_family_group', { groupId });

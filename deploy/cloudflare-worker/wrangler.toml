@@ -16,6 +16,6 @@ database_name = "gravityhub-family"
 database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 migrations_dir = "migrations"
 
-# 后台离线巡检（哪怕组长电脑关机，每 30 分钟仍自动巡检并推 Webhook）
+# 后台离线巡检（哪怕组长电脑关机，每 2 小时仍自动巡检并推 Webhook）
 [triggers]
-crons = ["*/30 * * * *"]
+crons = ["0 */2 * * *"]

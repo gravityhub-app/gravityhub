@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::process::Command;
 use std::sync::{Arc, RwLock};
+use tauri::Emitter;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -127,15 +128,29 @@ pub struct FamilyLockStateFile {
 
 type BucketWatermark = (u64, u64, u64, u64, i64);
 
+const MANUAL_SYNC_COOLDOWN_SECS: i64 = 30;
+const IDLE_HEARTBEAT_INTERVAL_SECS: i64 = 1800;
+const LIMIT_BACKOFF_SECS: i64 = 1800;
+
+#[derive(Debug, Clone, Default)]
+struct GroupSyncGuard {
+    last_payload_sig: String,
+    last_sync_at: i64,
+    backoff_until: i64,
+    last_manual_sync_at: i64,
+}
+
 static LOCK_CACHE: Lazy<RwLock<FamilyLockStateFile>> =
     Lazy::new(|| RwLock::new(load_lock_state_from_disk()));
 static BOARD_CACHE: Lazy<RwLock<HashMap<String, Value>>> =
-    Lazy::new(|| RwLock::new(HashMap::new()));
+    Lazy::new(|| RwLock::new(load_board_cache_from_disk()));
 static BADGE_CACHE: Lazy<RwLock<HashMap<String, AccountFamilyBadge>>> =
     Lazy::new(|| RwLock::new(rebuild_badges_from_config(&load_family_config())));
 static LAST_REPORTED_BUCKETS: Lazy<
     RwLock<HashMap<String, (i64, HashMap<(i64, String), BucketWatermark>)>>,
 > = Lazy::new(|| RwLock::new(HashMap::new()));
+static GROUP_SYNC_GUARDS: Lazy<RwLock<HashMap<String, GroupSyncGuard>>> =
+    Lazy::new(|| RwLock::new(HashMap::new()));
 
 fn bucket_watermark(b: &FamilyHourlyBucketRow) -> BucketWatermark {
     (
@@ -281,6 +296,72 @@ fn save_lock_state(state: &FamilyLockStateFile) {
     if let Ok(mut w) = LOCK_CACHE.write() {
         *w = state.clone();
     }
+}
+
+fn load_board_cache_from_path(path: &std::path::Path) -> HashMap<String, Value> {
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Ok(map) = serde_json::from_str::<HashMap<String, Value>>(&raw) {
+            return map;
+        }
+    }
+    HashMap::new()
+}
+
+fn load_board_cache_from_disk() -> HashMap<String, Value> {
+    load_board_cache_from_path(&paths::family_board_cache_file())
+}
+
+fn save_board_cache_to_disk(map: &HashMap<String, Value>) {
+    let _ = write_private_json(&paths::family_board_cache_file(), map);
+}
+
+fn compute_report_payload_sig(payload: &Value) -> String {
+    let active_state = payload
+        .get("active_state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let witnesses = payload.get("witnesses").cloned().unwrap_or(Value::Null);
+    let buckets = payload.get("buckets").cloned().unwrap_or(Value::Null);
+    let raw = format!("{active_state}|{}|{}", witnesses, buckets);
+    family_server::sha256_hex(&raw)
+}
+
+fn is_rate_limit_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("429")
+        || low.contains("d1_daily_limit")
+        || low.contains("7500")
+        || low.contains("too many requests")
+        || low.contains("limit") && low.contains("utc")
+}
+
+fn compute_limit_backoff_until(now: i64) -> i64 {
+    let next_utc_midnight = ((now / 86400) + 1) * 86400 + 60;
+    next_utc_midnight
+        .max(now + LIMIT_BACKOFF_SECS)
+        .min(now + 12 * 3600)
+}
+
+fn decide_background_sync(
+    now: i64,
+    guard: Option<&GroupSyncGuard>,
+    payload_sig: &str,
+    has_dirty_buckets: bool,
+) -> bool {
+    let Some(g) = guard else {
+        return true;
+    };
+    if now < g.backoff_until {
+        return false;
+    }
+    if !has_dirty_buckets
+        && g.last_payload_sig == payload_sig
+        && g.last_sync_at > 0
+        && now - g.last_sync_at < IDLE_HEARTBEAT_INTERVAL_SECS
+    {
+        return false;
+    }
+    true
 }
 
 fn rebuild_badges_from_config(cfg: &FamilyConfigFile) -> HashMap<String, AccountFamilyBadge> {
@@ -1002,6 +1083,14 @@ pub async fn join_family_group(
 }
 
 pub async fn sync_group_now(state: &Arc<SharedState>, group_id: &str) -> Result<Value, String> {
+    sync_group_internal(state, group_id, true).await
+}
+
+async fn sync_group_internal(
+    state: &Arc<SharedState>,
+    group_id: &str,
+    manual: bool,
+) -> Result<Value, String> {
     let mut cfg = load_family_config();
     let idx = cfg
         .groups
@@ -1009,9 +1098,41 @@ pub async fn sync_group_now(state: &Arc<SharedState>, group_id: &str) -> Result<
         .position(|g| g.group_id == group_id)
         .ok_or_else(|| "未找到该家庭组配置".to_string())?;
     let profile = cfg.groups[idx].clone();
+    let now_pre = Utc::now().timestamp();
+
+    if manual {
+        let in_manual_cooldown = GROUP_SYNC_GUARDS
+            .read()
+            .ok()
+            .and_then(|m| m.get(group_id).cloned())
+            .map(|g| g.last_manual_sync_at > 0 && now_pre - g.last_manual_sync_at < MANUAL_SYNC_COOLDOWN_SECS)
+            .unwrap_or(false);
+        if in_manual_cooldown {
+            if let Some(cached) = get_cached_board(group_id) {
+                return Ok(cached);
+            }
+        }
+    }
 
     let (payload, is_full, sent_marks) =
         build_report_payload_inner(state, &cfg, &profile, true).await?;
+    let payload_sig = compute_report_payload_sig(&payload);
+    let has_dirty_buckets = !sent_marks.is_empty();
+
+    if !manual {
+        let should_run = GROUP_SYNC_GUARDS
+            .read()
+            .ok()
+            .map(|m| decide_background_sync(now_pre, m.get(group_id), &payload_sig, has_dirty_buckets))
+            .unwrap_or(true);
+        if !should_run {
+            if let Some(cached) = get_cached_board(group_id) {
+                return Ok(cached);
+            }
+            return Err("后台处于低频保活或限额退避窗口，已跳过远端请求".to_string());
+        }
+    }
+
     let report_res = post_family_json(
         &profile.endpoint,
         "/v1/family/report",
@@ -1072,6 +1193,12 @@ pub async fn sync_group_now(state: &Arc<SharedState>, group_id: &str) -> Result<
             rep.get("board").filter(|v| v.is_object()).cloned()
         }
         Err(err) => {
+            if is_rate_limit_error(&err) {
+                if let Ok(mut gm) = GROUP_SYNC_GUARDS.write() {
+                    let g = gm.entry(group_id.to_string()).or_default();
+                    g.backoff_until = compute_limit_backoff_until(now);
+                }
+            }
             cfg.groups[idx].last_error = Some(err.clone());
             let _ = save_family_config(&cfg);
             return Err(err);
@@ -1080,7 +1207,18 @@ pub async fn sync_group_now(state: &Arc<SharedState>, group_id: &str) -> Result<
 
     let board = match inline_board {
         Some(b) => b,
-        None => get_family_json(&profile.endpoint, "/v1/family/board", &profile.member_token).await?,
+        None => match get_family_json(&profile.endpoint, "/v1/family/board", &profile.member_token).await {
+            Ok(b) => b,
+            Err(err) => {
+                if is_rate_limit_error(&err) {
+                    if let Ok(mut gm) = GROUP_SYNC_GUARDS.write() {
+                        let g = gm.entry(group_id.to_string()).or_default();
+                        g.backoff_until = compute_limit_backoff_until(now);
+                    }
+                }
+                return Err(err);
+            }
+        },
     };
     if let Some(g_name) = board.pointer("/group/name").and_then(|v| v.as_str()) {
         if !g_name.is_empty() && cfg.groups[idx].group_name != g_name {
@@ -1088,8 +1226,24 @@ pub async fn sync_group_now(state: &Arc<SharedState>, group_id: &str) -> Result<
             let _ = save_family_config(&cfg);
         }
     }
+    if let Ok(mut gm) = GROUP_SYNC_GUARDS.write() {
+        let g = gm.entry(group_id.to_string()).or_default();
+        g.last_payload_sig = payload_sig;
+        g.last_sync_at = now;
+        g.backoff_until = 0;
+        if manual {
+            g.last_manual_sync_at = now;
+        }
+    }
     if let Ok(mut w) = BOARD_CACHE.write() {
         w.insert(group_id.to_string(), board.clone());
+        save_board_cache_to_disk(&w);
+    }
+    if let Some(app) = state.app_handle.get() {
+        let _ = app.emit(
+            "family-board-updated",
+            json!({ "group_id": group_id, "board": board }),
+        );
     }
     Ok(board)
 }
@@ -1097,15 +1251,22 @@ pub async fn sync_group_now(state: &Arc<SharedState>, group_id: &str) -> Result<
 pub async fn sync_all_family_groups(state: &Arc<SharedState>) {
     let cfg = load_family_config();
     for g in cfg.groups.into_iter().filter(|g| g.enabled) {
-        let _ = sync_group_now(state, &g.group_id).await;
+        let _ = sync_group_internal(state, &g.group_id, false).await;
     }
 }
 
 pub fn get_cached_board(group_id: &str) -> Option<Value> {
-    BOARD_CACHE
-        .read()
-        .ok()
-        .and_then(|m| m.get(group_id).cloned())
+    if let Some(v) = BOARD_CACHE.read().ok().and_then(|m| m.get(group_id).cloned()) {
+        return Some(v);
+    }
+    let disk = load_board_cache_from_disk();
+    if let Some(v) = disk.get(group_id).cloned() {
+        if let Ok(mut w) = BOARD_CACHE.write() {
+            w.insert(group_id.to_string(), v.clone());
+        }
+        return Some(v);
+    }
+    None
 }
 
 pub async fn create_member_invite(
@@ -1585,7 +1746,7 @@ pub async fn deploy_family_cloudflare_worker(
 
         // 3. Write wrangler.local.toml
         let cfg = format!(
-            "name = \"{w_name}\"\nmain = \"worker.js\"\ncompatibility_date = \"2025-01-01\"\n\n[[d1_databases]]\nbinding = \"FAMILY_DB\"\ndatabase_name = \"{d_name}\"\ndatabase_id = \"{db_id}\"\nmigrations_dir = \"migrations\"\n\n[triggers]\ncrons = [\"*/30 * * * *\"]\n"
+            "name = \"{w_name}\"\nmain = \"worker.js\"\ncompatibility_date = \"2025-01-01\"\n\n[[d1_databases]]\nbinding = \"FAMILY_DB\"\ndatabase_name = \"{d_name}\"\ndatabase_id = \"{db_id}\"\nmigrations_dir = \"migrations\"\n\n[triggers]\ncrons = [\"0 */2 * * *\"]\n"
         );
         std::fs::write(work_dir.join("wrangler.local.toml"), cfg)
             .map_err(|e| format!("写入 wrangler.local.toml 失败: {e}"))?;
@@ -1900,5 +2061,64 @@ mod tests {
         let (dirty4, full4) = filter_incremental_buckets_against_cache(&cache, "fam_a", 10_000 + 6 * 3600, true, r4);
         assert!(full4);
         assert_eq!(dirty4.len(), 1);
+    }
+
+    #[test]
+    fn test_background_sync_idle_throttling_and_dirty_bypass() {
+        let g = GroupSyncGuard {
+            last_payload_sig: "sig_same".to_string(),
+            last_sync_at: 10_000,
+            backoff_until: 0,
+            last_manual_sync_at: 0,
+        };
+        // Unchanged & idle within 30m -> skip
+        assert!(!decide_background_sync(10_600, Some(&g), "sig_same", false));
+        // Dirty buckets bypass idle delay immediately
+        assert!(decide_background_sync(10_600, Some(&g), "sig_same", true));
+        // Witness / state signature changed -> bypass immediately
+        assert!(decide_background_sync(10_600, Some(&g), "sig_changed", false));
+        // After 30m idle heartbeat interval -> allow
+        assert!(decide_background_sync(10_000 + IDLE_HEARTBEAT_INTERVAL_SECS, Some(&g), "sig_same", false));
+    }
+
+    #[test]
+    fn test_rate_limit_backoff_respects_utc_midnight_bounds() {
+        assert!(is_rate_limit_error("D1_DAILY_LIMIT (HTTP 429)"));
+        assert!(is_rate_limit_error("error code 7500 exceeded limit"));
+        assert!(!is_rate_limit_error("connection timed out"));
+
+        // Right before UTC midnight (86300) -> floors to at least now + 1800
+        let now_near_mid = 86_400 * 20_000 + 86_300;
+        let b1 = compute_limit_backoff_until(now_near_mid);
+        assert_eq!(b1, now_near_mid + LIMIT_BACKOFF_SECS);
+
+        // Far from UTC midnight (04:00 UTC) -> caps at now + 12h
+        let now_early = 86_400 * 20_000 + 14_400;
+        let b2 = compute_limit_backoff_until(now_early);
+        assert_eq!(b2, now_early + 12 * 3600);
+
+        // Blocked while backoff active even with dirty buckets
+        let g = GroupSyncGuard {
+            last_payload_sig: "sig".to_string(),
+            last_sync_at: now_early,
+            backoff_until: b2,
+            last_manual_sync_at: now_early,
+        };
+        assert!(!decide_background_sync(now_early + 600, Some(&g), "sig2", true));
+        assert!(decide_background_sync(b2, Some(&g), "sig2", true));
+    }
+
+    #[test]
+    fn test_disk_board_cache_roundtrip_and_manual_cooldown_constant() {
+        assert_eq!(MANUAL_SYNC_COOLDOWN_SECS, 30);
+        let dir = std::env::temp_dir().join(format!("ghub_board_cache_test_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("family_board_cache.json");
+        let mut map = HashMap::new();
+        map.insert("fam_1".to_string(), json!({ "ok": true, "group": { "name": "Test" } }));
+        write_private_json(&file, &map).unwrap();
+        let loaded = load_board_cache_from_path(&file);
+        assert_eq!(loaded.get("fam_1").and_then(|v| v.pointer("/group/name")).and_then(|v| v.as_str()), Some("Test"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

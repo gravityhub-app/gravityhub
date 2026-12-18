@@ -45,6 +45,10 @@ pub fn family_lock_state_file() -> PathBuf {
     gravityhub_dir().join("family_lock_state.json")
 }
 
+pub fn family_board_cache_file() -> PathBuf {
+    gravityhub_dir().join("family_board_cache.json")
+}
+
 pub fn family_server_db_file() -> PathBuf {
     gravityhub_dir().join("family_server.db")
 }

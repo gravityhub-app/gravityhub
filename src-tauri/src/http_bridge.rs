@@ -1459,6 +1459,17 @@ async fn api_family_board(
     if gid.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "缺少 group_id" })));
     }
+    let cached_only = q
+        .get("cached_only")
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(false);
+    if cached_only {
+        let cached = crate::family_sync::get_cached_board(gid);
+        return (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "board": cached, "cached": true })),
+        );
+    }
     let refresh = q.get("refresh").map(|v| v == "1" || v == "true").unwrap_or(false);
     if !refresh {
         if let Some(cached) = crate::family_sync::get_cached_board(gid) {
