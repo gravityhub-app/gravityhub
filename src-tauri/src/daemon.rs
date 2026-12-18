@@ -13,7 +13,6 @@ use std::sync::{
     atomic::{AtomicBool, AtomicI64, Ordering},
     Arc, OnceLock,
 };
-use tauri::Emitter;
 use tokio::sync::Mutex;
 
 pub struct SharedState {
@@ -32,7 +31,7 @@ pub struct SharedState {
     pub orca_sync_lock: Mutex<()>,
     pub instances_refresh_lock: Mutex<()>,
     pub last_instances_refresh_ms: AtomicI64,
-    pub app_handle: OnceLock<tauri::AppHandle>,
+    pub app_handle: OnceLock<crate::runtime::AppHandle>,
     pub warmup_cooldowns: Mutex<HashMap<String, i64>>,
     pub next_warmup_slot: Mutex<Option<(i64, String)>>,
     pub last_keyring_heal_at: AtomicI64,
@@ -41,6 +40,7 @@ pub struct SharedState {
     pub last_silent_update_fail_at: AtomicI64,
     pub bridge_shutdown: Arc<tokio::sync::Notify>,
     pub main_window_visible: AtomicBool,
+    pub readonly_mode: AtomicBool,
     pub last_full_quota_refresh_at: AtomicI64,
     pub full_quota_refresh_lock: Mutex<()>,
     pub quota_failure_backoff: Mutex<HashMap<String, (u32, i64)>>,
@@ -77,6 +77,7 @@ impl SharedState {
             last_silent_update_fail_at: AtomicI64::new(0),
             bridge_shutdown: Arc::new(tokio::sync::Notify::new()),
             main_window_visible: AtomicBool::new(false),
+            readonly_mode: AtomicBool::new(false),
             last_full_quota_refresh_at: AtomicI64::new(0),
             full_quota_refresh_lock: Mutex::new(()),
             quota_failure_backoff: Mutex::new(HashMap::new()),
@@ -1203,9 +1204,7 @@ let gw_enabled = false;
             }
         }
         let _ = vault::save_vault(&guard);
-        if let Some(app) = state.app_handle.get() {
-            let _ = app.emit("instances-changed", ());
-        }
+        crate::runtime::emit_event(&state, "instances-changed", ());
     }
 }
 
@@ -1220,7 +1219,7 @@ pub fn trigger_foreground_stale_refresh_if_needed(state: Arc<SharedState>) -> bo
     state
         .last_full_quota_refresh_at
         .store(now, Ordering::Relaxed);
-    tauri::async_runtime::spawn(async move {
+    crate::runtime::spawn(async move {
         run_hot_quota_check(state).await;
     });
     true
@@ -1321,9 +1320,7 @@ pub async fn run_silent_tos_and_quota_check(state: Arc<SharedState>) {
             }
         }
         let _ = vault::save_vault(&guard);
-        if let Some(app) = state.app_handle.get() {
-            let _ = app.emit("instances-changed", ());
-        }
+        crate::runtime::emit_event(&state, "instances-changed", ());
     }
 }
 
@@ -1399,7 +1396,7 @@ pub async fn recheck_single_account(
     }
 
     let st = state.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::runtime::spawn(async move {
         let _ = refresh_instances_cache(&st).await;
     });
 
@@ -1890,7 +1887,7 @@ async fn tick_weekly_warmup_scheduler(state: &Arc<SharedState>) {
         if now >= due_ts {
             *state.next_warmup_slot.lock().await = None;
             let st = state.clone();
-            tauri::async_runtime::spawn(async move {
+            crate::runtime::spawn(async move {
                 let _ = run_single_weekly_warmup(&st, Some(target_email), true).await;
             });
         }
@@ -1975,9 +1972,7 @@ pub async fn refresh_instances_cache(state: &Arc<SharedState>) -> Vec<InstanceIn
         .last_instances_refresh_ms
         .store(Utc::now().timestamp_millis(), Ordering::Relaxed);
     if changed {
-        if let Some(app) = state.app_handle.get() {
-            let _ = app.emit("instances-changed", ());
-        }
+        crate::runtime::emit_event(state, "instances-changed", ());
     }
     insts
 }
@@ -2010,12 +2005,14 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
         Utc::now().timestamp() + next_jittered_hot_interval_secs(),
         Ordering::Relaxed,
     );
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        run_hot_quota_check(state_boot).await;
-    });
+    if !state.readonly_mode.load(Ordering::Relaxed) {
+        crate::runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            run_hot_quota_check(state_boot).await;
+        });
+    }
 
-    tauri::async_runtime::spawn(async move {
+    crate::runtime::spawn(async move {
         // Warm instance cache, live session attribution & incremental usage immediately on boot
         let boot_insts = refresh_instances_cache(&state).await;
         let boot_pairs = collect_attribution_pairs(&boot_insts);
@@ -2046,17 +2043,18 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
             tokio::time::sleep(std::time::Duration::from_secs(4)).await;
             tick += 1;
 
+            let is_readonly = state.readonly_mode.load(Ordering::Relaxed);
             // Overdue reset-window watch (~10m) & random staggered weekly (7d) warmup every ~32s
-            if tick % 150 == 0 {
+            if !is_readonly && tick % 150 == 0 {
                 let st = state.clone();
                 let att = overdue_refresh_attempts.clone();
-                tauri::async_runtime::spawn(async move {
+                crate::runtime::spawn(async move {
                     refresh_overdue_reset_accounts(st, att).await;
                 });
             }
-            if tick % 8 == 0 {
+            if !is_readonly && tick % 8 == 0 {
                 let st_w = state.clone();
-                tauri::async_runtime::spawn(async move {
+                crate::runtime::spawn(async move {
                     tick_weekly_warmup_scheduler(&st_w).await;
                 });
             }
@@ -2077,7 +2075,7 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
             if tick == 2 || tick % 21600 == 0 {
                 if let Some(url) = state.settings.lock().await.pricing_feed_url.clone() {
                     if !url.trim().is_empty() {
-                        tauri::async_runtime::spawn(async move {
+                        crate::runtime::spawn(async move {
                             let _ = crate::model_registry::sync_prices_from_url(&url).await;
                         });
                     }
@@ -2085,21 +2083,21 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
             }
 
             // Background update check (16s after startup, then every 6 hours) & optional silent auto-install
-            if tick == 4 || tick % 5400 == 0 {
+            if !is_readonly && (tick == 4 || tick % 5400 == 0) {
                 let st = state.clone();
-                tauri::async_runtime::spawn(async move {
+                crate::runtime::spawn(async move {
                     run_background_update_tick(&st).await;
                 });
             }
 
             // Jittered 12-18 minute hot-tier quota watch (zero automatic polling of idle standby accounts)
             let now_loop = Utc::now().timestamp();
-            if now_loop >= state.next_hot_quota_check_at.load(Ordering::Relaxed) {
+            if !is_readonly && now_loop >= state.next_hot_quota_check_at.load(Ordering::Relaxed) {
                 state
                     .next_hot_quota_check_at
                     .store(now_loop + next_jittered_hot_interval_secs(), Ordering::Relaxed);
                 let st = state.clone();
-                tauri::async_runtime::spawn(async move {
+                crate::runtime::spawn(async move {
                     run_hot_quota_check(st).await;
                 });
             }
@@ -2118,7 +2116,7 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
                     let st = state.clone();
                     let is_cloud = cloud_ready && ps.sync_mode == "cloud";
                     let now_sync = Utc::now().timestamp();
-                    tauri::async_runtime::spawn(async move {
+                    crate::runtime::spawn(async move {
                         if is_cloud && !crate::peer_sync::should_poll_cloud_relay_auto(&st, now_sync).await {
                             return;
                         }
@@ -2130,7 +2128,7 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
             // Periodic silent family-group pure-numeric sync & heartbeat (~20 minutes, hard budget enforced)
             if tick == 6 || tick % 300 == 0 {
                 let st = state.clone();
-                tauri::async_runtime::spawn(async move {
+                crate::runtime::spawn(async move {
                     crate::family_sync::sync_all_family_groups(&st).await;
                 });
             }

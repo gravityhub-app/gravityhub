@@ -373,7 +373,7 @@ async fn api_sync_exchange(
 /// Local sensitive endpoints on `127.0.0.1:3428` remain 100% unreachable from LAN.
 pub fn spawn_peer_sync_server(state: Arc<SharedState>, port: u16) {
     let bind_port = if port == 0 { 3429 } else { port };
-    tauri::async_runtime::spawn(async move {
+    crate::runtime::spawn(async move {
         let app = Router::new()
             .route("/api/sync/ping", get(api_sync_ping))
             .route("/api/sync/exchange", post(api_sync_exchange))

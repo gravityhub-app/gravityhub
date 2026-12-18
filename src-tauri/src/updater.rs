@@ -10,7 +10,6 @@ use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::{Emitter, Manager};
 
 pub fn current_app_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -31,6 +30,16 @@ pub fn current_platform_key() -> String {
 
 pub fn builtin_changelog() -> Vec<ReleaseChangelogEntry> {
     vec![
+        ReleaseChangelogEntry {
+            version: "0.3.7".to_string(),
+            published_at: "2026-12-19".to_string(),
+            title: "Headless Linux Daemon (gravityhubd), Cloud VM One-Shot Sync & Full ghub CLI Parity".to_string(),
+            notes: vec![
+                "Added zero-GUI headless binary `gravityhubd` (--daemon / --readonly / --sync-once / --switch-cli / --print-systemd-unit) with zero GTK/WebKit2GTK/X11 dependencies".to_string(),
+                "Added Linux x86_64 release builds (`gravityhubd-linux-x86_64.tar.gz` & `ghub-linux-x86_64.tar.gz`), Linux credential/port discovery, and unified SHA-256 installer script".to_string(),
+                "Expanded `ghub` CLI to near-100% GUI parity: accounts import/export/recheck/links, proxy set/test, cli switch/shared-server/slots, TOTP/2FA codes, reset markers, family management, warmup, orca, update, settings, and raw API".to_string(),
+            ],
+        },
         ReleaseChangelogEntry {
             version: "0.3.6".to_string(),
             published_at: "2026-12-18".to_string(),
@@ -250,9 +259,7 @@ fn select_platform_artifact(
 }
 
 fn emit_update_status(state: &Arc<SharedState>, status: &UpdateStatus) {
-    if let Some(app) = state.app_handle.get() {
-        let _ = app.emit("update-status-changed", status.clone());
-    }
+    crate::runtime::emit_event(state, "update-status-changed", status.clone());
 }
 
 fn build_updater_http_client(timeout_secs: u64) -> reqwest::Client {
@@ -696,7 +703,7 @@ pub async fn download_and_install_update(
                 .map_err(|e| format!("拉起静默安装包失败: {e}"))?;
         }
         if let Some(app) = state.app_handle.get().cloned() {
-            tauri::async_runtime::spawn(async move {
+            crate::runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                 crate::graceful_quit_app(&app);
             });
@@ -759,38 +766,53 @@ pub async fn download_and_install_update(
         return Err("未能定位已暂存的更新文件".to_string());
     }
 
-    let app = state
-        .app_handle
-        .get()
-        .cloned()
-        .ok_or_else(|| "应用句柄未就绪，无法自动重启完成更新".to_string())?;
+    // In headless mode, staged update is swapped in-place on disk; restart is managed by systemd/caller.
+    #[cfg(not(feature = "gui"))]
+    {
+        let _ = launch_exe;
+        let _ = silent_background;
+        let _ = state;
+        return Ok(format!(
+            "v{latest_clean} 已完成校验并原地替换（无头模式请重启 gravityhubd 进程/服务生效）"
+        ));
+    }
 
-    // If silent auto-install was triggered while main window is hidden in tray, relaunch silently in tray
-    let relaunch_hidden = if silent_background {
-        app.get_webview_window("main")
-            .and_then(|w| w.is_visible().ok())
-            .map(|vis| !vis)
-            .unwrap_or(true)
-    } else {
-        false
-    };
+    #[cfg(feature = "gui")]
+    {
+        use tauri::Manager;
+        let app = state
+            .app_handle
+            .get()
+            .cloned()
+            .ok_or_else(|| "应用句柄未就绪，无法自动重启完成更新".to_string())?;
 
-    let state_for_log = state.clone();
-    *state_for_log.last_sync_event.lock().await = Some(format!(
-        "{} 已安装 GravityHub v{}，正在无缝重启...",
-        chrono::Local::now().format("%H:%M:%S"),
-        latest_clean
-    ));
+        // If silent auto-install was triggered while main window is hidden in tray, relaunch silently in tray
+        let relaunch_hidden = if silent_background {
+            app.get_webview_window("main")
+                .and_then(|w| w.is_visible().ok())
+                .map(|vis| !vis)
+                .unwrap_or(true)
+        } else {
+            false
+        };
 
-    let bridge_shutdown = state.bridge_shutdown.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-        bridge_shutdown.notify_waiters();
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        crate::execute_main_thread_relaunch(&app, launch_exe, relaunch_hidden);
-    });
+        let state_for_log = state.clone();
+        *state_for_log.last_sync_event.lock().await = Some(format!(
+            "{} 已安装 GravityHub v{}，正在无缝重启...",
+            chrono::Local::now().format("%H:%M:%S"),
+            latest_clean
+        ));
 
-    Ok(format!("v{latest_clean} 已完成校验并原地替换，正在无缝重启..."))
+        let bridge_shutdown = state.bridge_shutdown.clone();
+        crate::runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            bridge_shutdown.notify_waiters();
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            crate::execute_main_thread_relaunch(&app, launch_exe, relaunch_hidden);
+        });
+
+        Ok(format!("v{latest_clean} 已完成校验并原地替换，正在无缝重启..."))
+    }
 }
 
 #[cfg(test)]

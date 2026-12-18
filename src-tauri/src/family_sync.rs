@@ -20,7 +20,6 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::process::Command;
 use std::sync::{Arc, RwLock};
-use tauri::Emitter;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -1308,12 +1307,11 @@ async fn sync_group_internal(
         w.insert(group_id.to_string(), board.clone());
         save_board_cache_to_disk(&w);
     }
-    if let Some(app) = state.app_handle.get() {
-        let _ = app.emit(
-            "family-board-updated",
-            json!({ "group_id": group_id, "board": board }),
-        );
-    }
+    crate::runtime::emit_event(
+        state,
+        "family-board-updated",
+        json!({ "group_id": group_id, "board": board }),
+    );
     Ok(board)
 }
 
@@ -1514,7 +1512,7 @@ pub fn apply_headless_watchdog(enabled: bool) -> Result<String, String> {
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         if enabled {
-            return Err("Linux 暂未内置系统级无窗保活守护安装，请使用 systemd user service 或手动以 `--headless` 运行".to_string());
+            return Err("Linux 请使用 `gravityhubd --print-systemd-unit` 生成 systemd 服务并启用常驻守护（云端无 systemd 环境推荐使用 `gravityhubd --sync-once` 配定时任务）".to_string());
         }
     }
 

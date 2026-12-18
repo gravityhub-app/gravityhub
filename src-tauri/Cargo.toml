@@ -1,6 +1,6 @@
 [package]
 name = "gravityhub"
-version = "0.3.6"
+version = "0.3.7"
 description = "GravityHub - Local-First, Zero-Proxy Workspace Orchestrator & Exact Token Accounting Hub"
 authors = ["GravityHub"]
 edition = "2021"
@@ -9,17 +9,28 @@ edition = "2021"
 name = "gravityhub_lib"
 crate-type = ["rlib"]
 
+[[bin]]
+name = "gravityhub"
+path = "src/main.rs"
+required-features = ["gui"]
+
+[[bin]]
+name = "gravityhubd"
+path = "src/bin/gravityhubd.rs"
+
 [workspace]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [features]
-default = ["custom-protocol"]
-custom-protocol = ["tauri/custom-protocol"]
+default = ["custom-protocol", "gui"]
+custom-protocol = ["tauri?/custom-protocol"]
+gui = ["dep:tauri", "dep:tauri-plugin-opener"]
+headless = []
 [dependencies]
-tauri = { version = "2", features = ["tray-icon"] }
-tauri-plugin-opener = "2"
+tauri = { version = "2", features = ["tray-icon"], optional = true }
+tauri-plugin-opener = { version = "2", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }

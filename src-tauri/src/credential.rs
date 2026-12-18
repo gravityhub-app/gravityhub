@@ -437,6 +437,13 @@ pub fn read_primary_credential() -> Result<Option<String>, String> {
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub fn read_primary_credential() -> Result<Option<String>, String> {
+    for p in [primary_cli_token_file(), paths::primary_oauth_token_file()] {
+        if let Ok(raw) = std::fs::read_to_string(&p) {
+            if !raw.trim().is_empty() {
+                return Ok(Some(raw));
+            }
+        }
+    }
     Ok(None)
 }
 

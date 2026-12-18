@@ -20,6 +20,11 @@ on:
         required: false
         default: true
         type: boolean
+      build_linux:
+        description: 'Build Linux x86_64 headless daemon (gravityhubd) & ghub CLI'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -49,8 +54,9 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           if ! gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
             {
-              echo '### Quick Install ghub CLI (SHA-256 Verified)'
+              echo '### Quick Install ghub CLI & Headless Daemon (SHA-256 Verified)'
               echo '- macOS (Universal): `curl -fsSL https://raw.githubusercontent.com/gravityhub-app/gravityhub/main/scripts/install-ghub.sh | sh`'
+              echo '- Linux (x86_64 CLI + gravityhubd daemon): `GHUB_INSTALL_DAEMON=1 curl -fsSL https://raw.githubusercontent.com/gravityhub-app/gravityhub/main/scripts/install-ghub.sh | sh`'
               echo '- Windows (PowerShell): `irm https://raw.githubusercontent.com/gravityhub-app/gravityhub/main/scripts/install-ghub.ps1 | iex`'
               echo ''
               echo '> macOS First-Launch Note: Open-source builds use ad-hoc signing (`xattr -cr /Applications/GravityHub.app` clears Gatekeeper quarantine after browser download).'
@@ -191,10 +197,58 @@ jobs:
         run: |
           gh release upload "$TAG" release-assets/* -R "${{ github.repository }}" --clobber
 
+  build-linux:
+    name: Build Linux (x86_64 Headless Daemon & CLI)
+    needs: [prepare-release]
+    if: github.event_name == 'push' || inputs.build_linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build gravityhubd (headless) & ghub CLI
+        run: |
+          CARGO_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          export RUSTFLAGS="--remap-path-prefix=${{ github.workspace }}=/src --remap-path-prefix=$HOME=/home/builder --remap-path-prefix=$CARGO_DIR=/.cargo"
+          cargo build --manifest-path src-tauri/Cargo.toml --no-default-features --features headless --bin gravityhubd --release --locked
+          cargo build --manifest-path cli/Cargo.toml --release --locked
+
+      - name: Collect Linux artifacts & checksums
+        run: |
+          mkdir -p release-assets/bin
+          cp src-tauri/target/release/gravityhubd release-assets/bin/gravityhubd
+          chmod 755 release-assets/bin/gravityhubd
+          tar -czf release-assets/gravityhubd-linux-x86_64.tar.gz -C release-assets/bin gravityhubd
+          rm -f release-assets/bin/gravityhubd
+          cp cli/target/release/ghub release-assets/bin/ghub
+          chmod 755 release-assets/bin/ghub
+          tar -czf release-assets/ghub-linux-x86_64.tar.gz -C release-assets/bin ghub
+          rm -rf release-assets/bin
+          (cd release-assets && sha256sum * > ../SHA256SUMS-linux.txt)
+          mv SHA256SUMS-linux.txt release-assets/SHA256SUMS-linux.txt
+
+      - name: Attest Linux build provenance
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-checksums: 'release-assets/SHA256SUMS-linux.txt'
+
+      - name: Upload Linux assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          gh release upload "$TAG" release-assets/* -R "${{ github.repository }}" --clobber
+
   finalize-checksums:
     name: Merge SHA256SUMS.txt
-    needs: [prepare-release, build-windows, build-macos]
-    if: always() && (needs.build-windows.result == 'success' || needs.build-macos.result == 'success')
+    needs: [prepare-release, build-windows, build-macos, build-linux]
+    if: always() && (needs.build-windows.result == 'success' || needs.build-macos.result == 'success' || needs.build-linux.result == 'success')
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -235,11 +289,14 @@ jobs:
           mac_gz = pick("-darwin-universal.bin.gz")
           win_exe = pick("_x64-setup.exe")
           mac_dmg = pick("_universal.dmg")
+          linux_daemon = pick("gravityhubd-linux-x86_64.tar.gz")
           if win_gz:
               platforms["windows-x86_64"] = {"kind": "binary_gz", **win_gz}
           if mac_gz:
               platforms["darwin-aarch64"] = {"kind": "binary_gz", **mac_gz}
               platforms["darwin-x86_64"] = {"kind": "binary_gz", **mac_gz}
+          if linux_daemon:
+              platforms["linux-x86_64"] = {"kind": "tar_gz", **linux_daemon}
           if win_exe:
               installers["windows-x86_64"] = win_exe
           if mac_dmg:

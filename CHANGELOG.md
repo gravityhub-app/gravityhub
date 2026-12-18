@@ -2,6 +2,13 @@
 
 All notable changes to GravityHub will be documented in this file.
 
+## [0.3.7] - 2026-12-19
+
+### Added & Improved
+- **Headless Linux Daemon (`gravityhubd`)**: Added zero-GUI binary compiled with `--no-default-features --features headless` (zero GTK, WebKit2GTK, X11, or tray dependencies). Supports `--daemon`, `--readonly`, `--port`, `--sync-port`, `--sync-once`, `--cloud-url`, `--sync-code`, `--full-usage`, `--switch-cli <email>`, and `--print-systemd-unit`.
+- **Cloud VM One-Shot Sync & Linux Support**: Added Linux x86_64 CI build (`gravityhubd-linux-x86_64.tar.gz` & `ghub-linux-x86_64.tar.gz`), Linux CLI credential discovery, `ss -tlnp` port fallback, and updated `scripts/install-ghub.sh` with `GHUB_INSTALL_DAEMON=1`.
+- **Near-100% GUI Parity in `ghub` CLI**: Expanded `ghub` with account import/export/recheck/remove/migrate/links, proxy set/test, switch-log, launch, CLI status/switch/shared-server/slots, pure-Rust RFC 6238 TOTP/2FA commands, reset markers, history import, full family management, sync configure, warmup, orca, update, settings, and raw loopback API calls.
+
 ## [0.3.6] - 2026-12-18
 
 ### Added & Improved

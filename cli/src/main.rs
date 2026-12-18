@@ -19,6 +19,12 @@ pub struct GlobalOpts {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpMethod {
+    Get,
+    Post,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Help,
     Version,
@@ -48,6 +54,14 @@ pub enum Command {
     Family { action: FamilyAction },
     Sync { action: SyncAction },
     Doctor,
+    HttpCall {
+        method: HttpMethod,
+        path: String,
+        body: Option<Value>,
+        out_file: Option<String>,
+        raw_field: Option<String>,
+        redact: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,9 +131,26 @@ pub fn parse_cli_args(args: &[String]) -> Result<(GlobalOpts, Command), String> 
             }
             Command::Status
         }
-        "accounts" => Command::Accounts {
-            refresh: parse_flag_only(rest, "--refresh", "accounts")?,
+        "accounts" => parse_accounts_args(rest)?,
+        "proxy" => parse_proxy_args(rest)?,
+        "switch-log" => parse_switch_log_args(rest)?,
+        "launch" => parse_launch_args(rest)?,
+        "cli" => parse_cli_sub_args(rest)?,
+        "totp" => parse_totp_args(rest)?,
+        "reset-marker" => parse_reset_marker_args(rest)?,
+        "import-history" => Command::HttpCall {
+            method: HttpMethod::Post,
+            path: "/api/import_history".to_string(),
+            body: Some(json!({})),
+            out_file: None,
+            raw_field: None,
+            redact: true,
         },
+        "warmup" => parse_simple_action_args(rest, "warmup", "/api/warmup/status", "/api/warmup/run")?,
+        "orca" => parse_simple_action_args(rest, "orca", "/api/orca/accounts", "/api/orca/sync")?,
+        "update" => parse_update_args(rest)?,
+        "settings" => parse_settings_args(rest)?,
+        "api" => parse_raw_api_args(rest)?,
         "quota" => Command::Quota {
             refresh: parse_flag_only(rest, "--refresh", "quota")?,
         },
@@ -278,6 +309,520 @@ fn parse_requests_args(rest: &[String]) -> Result<Command, String> {
     })
 }
 
+fn url_encode_cli(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn read_json_flag_or_file(args: &[String], flag_json: &str, flag_file: &str) -> Result<Option<Value>, String> {
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == flag_json {
+            let raw = args.get(i + 1).ok_or_else(|| format!("Missing JSON after {flag_json}"))?;
+            let v: Value = serde_json::from_str(raw).map_err(|e| format!("Invalid JSON for {flag_json}: {e}"))?;
+            return Ok(Some(v));
+        }
+        if args[i] == flag_file {
+            let path = args.get(i + 1).ok_or_else(|| format!("Missing path after {flag_file}"))?;
+            let raw = std::fs::read_to_string(path).map_err(|e| format!("Failed reading {path}: {e}"))?;
+            let v: Value = serde_json::from_str(&raw).map_err(|e| format!("Invalid JSON in {path}: {e}"))?;
+            return Ok(Some(v));
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+fn find_flag_value(args: &[String], flag: &str) -> Option<String> {
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == flag {
+            return args.get(i + 1).cloned();
+        }
+        if let Some(rest) = args[i].strip_prefix(&format!("{flag}=")) {
+            return Some(rest.to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_accounts_args(rest: &[String]) -> Result<Command, String> {
+    if rest.is_empty() || rest.iter().all(|t| t == "--refresh") {
+        return Ok(Command::Accounts {
+            refresh: parse_flag_only(rest, "--refresh", "accounts")?,
+        });
+    }
+    match rest[0].to_lowercase().as_str() {
+        "list" => Ok(Command::Accounts {
+            refresh: parse_flag_only(&rest[1..], "--refresh", "accounts list")?,
+        }),
+        "recheck" => {
+            let email = rest.get(1).ok_or_else(|| "Usage: ghub accounts recheck <email>".to_string())?;
+            Ok(Command::HttpCall {
+                method: HttpMethod::Post,
+                path: "/api/accounts/recheck".to_string(),
+                body: Some(json!({ "email": email.trim() })),
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        "remove" => {
+            let email = rest.get(1).ok_or_else(|| "Usage: ghub accounts remove <email>".to_string())?;
+            Ok(Command::HttpCall {
+                method: HttpMethod::Post,
+                path: "/api/accounts/remove".to_string(),
+                body: Some(json!({ "email": email.trim() })),
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        "migrate" => Ok(Command::HttpCall {
+            method: HttpMethod::Post,
+            path: "/api/migrate".to_string(),
+            body: Some(json!({})),
+            out_file: None,
+            raw_field: None,
+            redact: true,
+        }),
+        "import" => {
+            let src = rest.get(1).ok_or_else(|| "Usage: ghub accounts import <file|->".to_string())?;
+            let raw_text = if src == "-" {
+                use std::io::Read;
+                let mut buf = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|e| format!("Failed reading stdin: {e}"))?;
+                buf
+            } else {
+                std::fs::read_to_string(src).map_err(|e| format!("Failed reading {src}: {e}"))?
+            };
+            Ok(Command::HttpCall {
+                method: HttpMethod::Post,
+                path: "/api/accounts/import_paste".to_string(),
+                body: Some(json!({ "raw_text": raw_text })),
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        "export" => {
+            let email = find_flag_value(&rest[1..], "--email");
+            let all = rest[1..].iter().any(|x| x == "--all");
+            let include_totp = rest[1..].iter().any(|x| x == "--include-totp");
+            let out_file = find_flag_value(&rest[1..], "--out");
+            let mut qs = vec![format!("only_healthy={}", if all { "false" } else { "true" })];
+            if include_totp {
+                qs.push("include_totp=true".to_string());
+            }
+            if let Some(em) = email {
+                qs.push(format!("email={}", url_encode_cli(&em)));
+            }
+            Ok(Command::HttpCall {
+                method: HttpMethod::Get,
+                path: format!("/api/accounts/export_json?{}", qs.join("&")),
+                body: None,
+                raw_field: out_file.as_ref().map(|_| "json".to_string()),
+                out_file,
+                redact: false,
+            })
+        }
+        "link" => {
+            let email = rest.get(1).ok_or_else(|| "Usage: ghub accounts link <email> [--force]".to_string())?;
+            let force = rest[2..].iter().any(|x| x == "--force");
+            Ok(Command::HttpCall {
+                method: HttpMethod::Post,
+                path: "/api/accounts/action_link".to_string(),
+                body: Some(json!({ "email": email.trim(), "force_refresh": force })),
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        "links-batch" => {
+            let kind = find_flag_value(&rest[1..], "--kind").unwrap_or_else(|| "all".to_string());
+            let force = rest[1..].iter().any(|x| x == "--force");
+            Ok(Command::HttpCall {
+                method: HttpMethod::Post,
+                path: "/api/accounts/action_links_batch".to_string(),
+                body: Some(json!({ "kind": kind, "force_refresh": force })),
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        other => Err(format!("Unknown `accounts` subcommand `{other}`. Run `ghub --help`.")),
+    }
+}
+
+fn parse_proxy_args(rest: &[String]) -> Result<Command, String> {
+    let sub = rest.first().map(|s| s.to_lowercase()).unwrap_or_default();
+    match sub.as_str() {
+        "set" => {
+            let email = rest.get(1).ok_or_else(|| "Usage: ghub proxy set <email> <url|direct|clear>".to_string())?;
+            let raw = rest.get(2).ok_or_else(|| "Usage: ghub proxy set <email> <url|direct|clear>".to_string())?;
+            let proxy_url = if raw.eq_ignore_ascii_case("clear") || raw.eq_ignore_ascii_case("none") {
+                Value::Null
+            } else {
+                json!(raw.trim())
+            };
+            Ok(Command::HttpCall {
+                method: HttpMethod::Post,
+                path: "/api/accounts/proxy".to_string(),
+                body: Some(json!({ "email": email.trim(), "proxy_url": proxy_url })),
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        "test" => {
+            let proxy_url = rest.get(1).map(|s| s.trim().to_string());
+            Ok(Command::HttpCall {
+                method: HttpMethod::Post,
+                path: "/api/proxy/test".to_string(),
+                body: Some(json!({ "proxy_url": proxy_url })),
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        _ => Err("Usage: ghub proxy <set <email> <url|direct|clear> | test [url]>".to_string()),
+    }
+}
+
+fn parse_switch_log_args(rest: &[String]) -> Result<Command, String> {
+    let limit = find_flag_value(rest, "--limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(50)
+        .clamp(1, 500);
+    Ok(Command::HttpCall {
+        method: HttpMethod::Get,
+        path: format!("/api/switch_events?limit={limit}"),
+        body: None,
+        out_file: None,
+        raw_field: None,
+        redact: true,
+    })
+}
+
+fn parse_launch_args(rest: &[String]) -> Result<Command, String> {
+    let email = rest.first().ok_or_else(|| "Usage: ghub launch <email>".to_string())?;
+    Ok(Command::HttpCall {
+        method: HttpMethod::Post,
+        path: "/api/agy/launch".to_string(),
+        body: Some(json!({ "email": email.trim() })),
+        out_file: None,
+        raw_field: None,
+        redact: true,
+    })
+}
+
+fn parse_cli_sub_args(rest: &[String]) -> Result<Command, String> {
+    let sub = rest.first().map(|s| s.to_lowercase()).unwrap_or_else(|| "status".to_string());
+    match sub.as_str() {
+        "status" => Ok(Command::HttpCall {
+            method: HttpMethod::Get,
+            path: "/api/agy/cli".to_string(),
+            body: None,
+            out_file: None,
+            raw_field: None,
+            redact: true,
+        }),
+        "switch" => {
+            let email = rest.get(1).ok_or_else(|| "Usage: ghub cli switch <email> [--restart-conv <id>]".to_string())?;
+            let cid = find_flag_value(&rest[2..], "--restart-conv");
+            Ok(Command::HttpCall {
+                method: HttpMethod::Post,
+                path: "/api/agy/cli/switch".to_string(),
+                body: Some(json!({ "email": email.trim(), "restart_conversation_id": cid })),
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        "shared-server" => {
+            let mode = rest.get(1).map(|s| s.to_lowercase()).unwrap_or_default();
+            let enabled = match mode.as_str() {
+                "on" | "1" | "true" | "enable" => true,
+                "off" | "0" | "false" | "disable" => false,
+                _ => return Err("Usage: ghub cli shared-server <on|off>".to_string()),
+            };
+            Ok(Command::HttpCall {
+                method: HttpMethod::Post,
+                path: "/api/agy/cli/shared-server".to_string(),
+                body: Some(json!({ "enabled": enabled })),
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        "slots" => Ok(Command::HttpCall {
+            method: HttpMethod::Get,
+            path: "/api/cli/slots".to_string(),
+            body: None,
+            out_file: None,
+            raw_field: None,
+            redact: true,
+        }),
+        "slot-prep" => {
+            let slot = rest.get(1).ok_or_else(|| "Usage: ghub cli slot-prep <slot_id> <email>".to_string())?;
+            let email = rest.get(2).ok_or_else(|| "Usage: ghub cli slot-prep <slot_id> <email>".to_string())?;
+            Ok(Command::HttpCall {
+                method: HttpMethod::Post,
+                path: "/api/cli/slot".to_string(),
+                body: Some(json!({ "slot_id": slot.trim(), "email": email.trim() })),
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        _ => Err("Usage: ghub cli [status | switch <email> [--restart-conv <id>] | shared-server <on|off> | slots | slot-prep <slot> <email>]".to_string()),
+    }
+}
+
+fn parse_totp_args(rest: &[String]) -> Result<Command, String> {
+    let sub = rest.first().map(|s| s.to_lowercase()).unwrap_or_else(|| "list".to_string());
+    match sub.as_str() {
+        "list" => {
+            let reveal = rest[1..].iter().any(|x| x == "--reveal");
+            Ok(Command::HttpCall {
+                method: HttpMethod::Get,
+                path: if reveal { "/api/totp?reveal=1".to_string() } else { "/api/totp".to_string() },
+                body: None,
+                out_file: None,
+                raw_field: None,
+                redact: !reveal,
+            })
+        }
+        "code" => {
+            let target = rest.get(1).ok_or_else(|| "Usage: ghub totp code <name|id|email>".to_string())?;
+            Ok(Command::HttpCall {
+                method: HttpMethod::Get,
+                path: format!("/api/totp/code?target={}", url_encode_cli(target)),
+                body: None,
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        "add" => {
+            let name = find_flag_value(&rest[1..], "--name").ok_or_else(|| "Missing --name".to_string())?;
+            let secret = find_flag_value(&rest[1..], "--secret").ok_or_else(|| "Missing --secret".to_string())?;
+            let issuer = find_flag_value(&rest[1..], "--issuer").unwrap_or_default();
+            let backup = find_flag_value(&rest[1..], "--backup").unwrap_or_default();
+            Ok(Command::HttpCall {
+                method: HttpMethod::Post,
+                path: "/api/totp/save".to_string(),
+                body: Some(json!({ "name": name, "issuer": issuer, "secret": secret, "backup_codes": backup })),
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        "delete" => {
+            let id = rest.get(1).ok_or_else(|| "Usage: ghub totp delete <id>".to_string())?;
+            Ok(Command::HttpCall {
+                method: HttpMethod::Post,
+                path: "/api/totp/delete".to_string(),
+                body: Some(json!({ "id": id.trim() })),
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        "account" => {
+            let email = rest.get(1).ok_or_else(|| "Usage: ghub totp account <email> [--reveal]".to_string())?;
+            let reveal = rest[2..].iter().any(|x| x == "--reveal");
+            Ok(Command::HttpCall {
+                method: HttpMethod::Get,
+                path: format!("/api/totp/account?email={}{}", url_encode_cli(email), if reveal { "&reveal=1" } else { "" }),
+                body: None,
+                out_file: None,
+                raw_field: None,
+                redact: !reveal,
+            })
+        }
+        "account-set" => {
+            let email = rest.get(1).ok_or_else(|| "Usage: ghub totp account-set <email> [--secret <s>] [--backup <b>]".to_string())?;
+            let mut body = json!({ "email": email.trim() });
+            if let Some(s) = find_flag_value(&rest[2..], "--secret") {
+                body["totp_secret"] = json!(s);
+            }
+            if let Some(b) = find_flag_value(&rest[2..], "--backup") {
+                body["backup_codes"] = json!(b);
+            }
+            Ok(Command::HttpCall {
+                method: HttpMethod::Post,
+                path: "/api/totp/account".to_string(),
+                body: Some(body),
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        _ => Err("Usage: ghub totp [list [--reveal] | code <target> | add --name <n> --secret <s> | delete <id> | account <email> | account-set <email>]".to_string()),
+    }
+}
+
+fn parse_reset_marker_args(rest: &[String]) -> Result<Command, String> {
+    let sub = rest.first().map(|s| s.to_lowercase()).unwrap_or_default();
+    match sub.as_str() {
+        "add" => {
+            let scope_or_email = rest.get(1).ok_or_else(|| "Usage: ghub reset-marker add <email|global> [--ts <unix>] [--note <text>]".to_string())?;
+            let is_global = scope_or_email.eq_ignore_ascii_case("global");
+            let mut body = json!({
+                "scope": if is_global { "global" } else { "account" },
+                "account": if is_global { Value::Null } else { json!(scope_or_email.trim()) },
+                "note": find_flag_value(&rest[2..], "--note").unwrap_or_default(),
+            });
+            if let Some(ts_s) = find_flag_value(&rest[2..], "--ts") {
+                let ts = ts_s.parse::<i64>().map_err(|_| format!("Invalid --ts `{ts_s}`"))?;
+                body["reset_ts"] = json!(ts);
+            }
+            Ok(Command::HttpCall {
+                method: HttpMethod::Post,
+                path: "/api/usage/reset-marker".to_string(),
+                body: Some(body),
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        "delete" => {
+            let id_s = rest.get(1).ok_or_else(|| "Usage: ghub reset-marker delete <id>".to_string())?;
+            let id = id_s.parse::<i64>().map_err(|_| format!("Invalid id `{id_s}`"))?;
+            Ok(Command::HttpCall {
+                method: HttpMethod::Post,
+                path: "/api/usage/reset-marker/delete".to_string(),
+                body: Some(json!({ "id": id })),
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        _ => Err("Usage: ghub reset-marker <add <email|global> [--ts <unix>] [--note <t>] | delete <id>>".to_string()),
+    }
+}
+
+fn parse_simple_action_args(rest: &[String], name: &str, status_path: &str, run_path: &str) -> Result<Command, String> {
+    let sub = rest.first().map(|s| s.to_lowercase()).unwrap_or_else(|| "status".to_string());
+    match sub.as_str() {
+        "status" | "accounts" => Ok(Command::HttpCall {
+            method: HttpMethod::Get,
+            path: status_path.to_string(),
+            body: None,
+            out_file: None,
+            raw_field: None,
+            redact: true,
+        }),
+        "run" | "sync" => Ok(Command::HttpCall {
+            method: HttpMethod::Post,
+            path: run_path.to_string(),
+            body: Some(json!({})),
+            out_file: None,
+            raw_field: None,
+            redact: true,
+        }),
+        _ => Err(format!("Usage: ghub {name} [status|run]")),
+    }
+}
+
+fn parse_update_args(rest: &[String]) -> Result<Command, String> {
+    let sub = rest.first().map(|s| s.to_lowercase()).unwrap_or_else(|| "status".to_string());
+    match sub.as_str() {
+        "status" => Ok(Command::HttpCall {
+            method: HttpMethod::Get,
+            path: "/api/update/status".to_string(),
+            body: None,
+            out_file: None,
+            raw_field: None,
+            redact: true,
+        }),
+        "check" => Ok(Command::HttpCall {
+            method: HttpMethod::Post,
+            path: "/api/update/check".to_string(),
+            body: Some(json!({})),
+            out_file: None,
+            raw_field: None,
+            redact: true,
+        }),
+        "install" => Ok(Command::HttpCall {
+            method: HttpMethod::Post,
+            path: "/api/update/install".to_string(),
+            body: Some(json!({})),
+            out_file: None,
+            raw_field: None,
+            redact: true,
+        }),
+        _ => Err("Usage: ghub update [status|check|install]".to_string()),
+    }
+}
+
+fn parse_settings_args(rest: &[String]) -> Result<Command, String> {
+    let sub = rest.first().map(|s| s.to_lowercase()).unwrap_or_else(|| "get".to_string());
+    match sub.as_str() {
+        "get" => {
+            let reveal = rest[1..].iter().any(|x| x == "--reveal");
+            Ok(Command::HttpCall {
+                method: HttpMethod::Get,
+                path: if reveal { "/api/settings?reveal=1".to_string() } else { "/api/settings".to_string() },
+                body: None,
+                out_file: None,
+                raw_field: None,
+                redact: !reveal,
+            })
+        }
+        "set" => {
+            let body = read_json_flag_or_file(&rest[1..], "--json", "--file")?
+                .ok_or_else(|| "Usage: ghub settings set (--json '<obj>' | --file <path>)".to_string())?;
+            Ok(Command::HttpCall {
+                method: HttpMethod::Post,
+                path: "/api/settings".to_string(),
+                body: Some(body),
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        _ => Err("Usage: ghub settings [get [--reveal] | set (--json '<obj>' | --file <path>)]".to_string()),
+    }
+}
+
+fn parse_raw_api_args(rest: &[String]) -> Result<Command, String> {
+    let method_s = rest.first().ok_or_else(|| "Usage: ghub api <GET|POST> <path> [--json '<obj>' | --file <path>]".to_string())?;
+    let path = rest.get(1).ok_or_else(|| "Usage: ghub api <GET|POST> <path> [--json '<obj>' | --file <path>]".to_string())?;
+    if !path.starts_with('/') {
+        return Err(format!("API path must start with '/': {path}"));
+    }
+    let method = match method_s.to_ascii_uppercase().as_str() {
+        "GET" => HttpMethod::Get,
+        "POST" => HttpMethod::Post,
+        _ => return Err(format!("Unsupported HTTP method `{method_s}` (expected GET or POST)")),
+    };
+    let body = if method == HttpMethod::Post {
+        Some(read_json_flag_or_file(&rest[2..], "--json", "--file")?.unwrap_or_else(|| json!({})))
+    } else {
+        None
+    };
+    Ok(Command::HttpCall {
+        method,
+        path: path.clone(),
+        body,
+        out_file: None,
+        raw_field: None,
+        redact: true,
+    })
+}
+
 fn parse_family_args(rest: &[String]) -> Result<Command, String> {
     if rest.is_empty() {
         return Ok(Command::Family {
@@ -289,18 +834,7 @@ fn parse_family_args(rest: &[String]) -> Result<Command, String> {
             action: FamilyAction::State,
         }),
         "board" => {
-            let mut group: Option<String> = None;
-            let mut i = 1usize;
-            while i < rest.len() {
-                if rest[i] == "--group" {
-                    i += 1;
-                    let v = rest.get(i).ok_or_else(|| "Missing ID after --group".to_string())?;
-                    group = Some(v.trim().to_string());
-                } else {
-                    return Err(format!("Unknown option `{}` for `family board`", rest[i]));
-                }
-                i += 1;
-            }
+            let group = find_flag_value(&rest[1..], "--group");
             Ok(Command::Family {
                 action: FamilyAction::Board { group },
             })
@@ -308,7 +842,150 @@ fn parse_family_args(rest: &[String]) -> Result<Command, String> {
         "sync" if rest.len() == 1 => Ok(Command::Family {
             action: FamilyAction::Sync,
         }),
-        _ => Err("Usage: ghub family [state | board [--group <id>] | sync]".to_string()),
+        "sync" => {
+            let group = find_flag_value(&rest[1..], "--group").unwrap_or_default();
+            Ok(Command::HttpCall {
+                method: HttpMethod::Post,
+                path: "/api/family/sync".to_string(),
+                body: Some(json!({ "group_id": group })),
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        "create" => {
+            let body = read_json_flag_or_file(&rest[1..], "--body", "--file")?
+                .ok_or_else(|| "Usage: ghub family create (--body '<json>' | --file <path>)".to_string())?;
+            Ok(Command::HttpCall {
+                method: HttpMethod::Post,
+                path: "/api/family/groups".to_string(),
+                body: Some(body),
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        "preview-invite" => {
+            let code = rest.get(1).ok_or_else(|| "Usage: ghub family preview-invite <code>".to_string())?;
+            Ok(Command::HttpCall {
+                method: HttpMethod::Post,
+                path: "/api/family/invite/preview".to_string(),
+                body: Some(json!({ "invite_code": code.trim() })),
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        "join" => {
+            let body = read_json_flag_or_file(&rest[1..], "--body", "--file")?
+                .ok_or_else(|| "Usage: ghub family join (--body '<json>' | --file <path>)".to_string())?;
+            Ok(Command::HttpCall {
+                method: HttpMethod::Post,
+                path: "/api/family/join".to_string(),
+                body: Some(body),
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        "invite" => {
+            let group_id = find_flag_value(&rest[1..], "--group").ok_or_else(|| "Missing --group".to_string())?;
+            let display_name = find_flag_value(&rest[1..], "--name").ok_or_else(|| "Missing --name".to_string())?;
+            let expected_email = find_flag_value(&rest[1..], "--email");
+            let gem: f64 = find_flag_value(&rest[1..], "--gemini").and_then(|v| v.parse().ok()).unwrap_or(20.0);
+            let cla: f64 = find_flag_value(&rest[1..], "--claude").and_then(|v| v.parse().ok()).unwrap_or(20.0);
+            Ok(Command::HttpCall {
+                method: HttpMethod::Post,
+                path: "/api/family/invites".to_string(),
+                body: Some(json!({
+                    "group_id": group_id,
+                    "display_name": display_name,
+                    "expected_email": expected_email,
+                    "gemini_share_pct": gem,
+                    "claude_share_pct": cla,
+                })),
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        "rules" => {
+            let group_id = find_flag_value(&rest[1..], "--group").ok_or_else(|| "Missing --group".to_string())?;
+            let mut body = read_json_flag_or_file(&rest[1..], "--body", "--file")?
+                .ok_or_else(|| "Usage: ghub family rules --group <id> (--body '<json>' | --file <path>)".to_string())?;
+            body["group_id"] = json!(group_id);
+            Ok(Command::HttpCall {
+                method: HttpMethod::Post,
+                path: "/api/family/rules".to_string(),
+                body: Some(body),
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        "webhook-test" => {
+            let group_id = find_flag_value(&rest[1..], "--group").ok_or_else(|| "Missing --group".to_string())?;
+            let url = find_flag_value(&rest[1..], "--webhook");
+            Ok(Command::HttpCall {
+                method: HttpMethod::Post,
+                path: "/api/family/webhook/test".to_string(),
+                body: Some(json!({ "group_id": group_id, "webhook_url": url.unwrap_or_default() })),
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        "member" => {
+            let group_id = find_flag_value(&rest[1..], "--group").ok_or_else(|| "Missing --group".to_string())?;
+            let member_id = find_flag_value(&rest[1..], "--member").ok_or_else(|| "Missing --member".to_string())?;
+            let mut body = read_json_flag_or_file(&rest[1..], "--body", "--file")?
+                .ok_or_else(|| "Usage: ghub family member --group <id> --member <mid> (--body '<json>' | --file <path>)".to_string())?;
+            body["group_id"] = json!(group_id);
+            body["member_id"] = json!(member_id);
+            Ok(Command::HttpCall {
+                method: HttpMethod::Post,
+                path: "/api/family/member/update".to_string(),
+                body: Some(body),
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        "remove" => {
+            let group_id = rest.get(1).ok_or_else(|| "Usage: ghub family remove <group_id>".to_string())?;
+            Ok(Command::HttpCall {
+                method: HttpMethod::Post,
+                path: "/api/family/group/remove".to_string(),
+                body: Some(json!({ "group_id": group_id.trim() })),
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        "report-preview" => {
+            let group_id = find_flag_value(&rest[1..], "--group").ok_or_else(|| "Missing --group".to_string())?;
+            Ok(Command::HttpCall {
+                method: HttpMethod::Get,
+                path: format!("/api/family/report-preview?group_id={}", url_encode_cli(&group_id)),
+                body: None,
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        "local-options" => {
+            let body = read_json_flag_or_file(&rest[1..], "--body", "--file")?
+                .ok_or_else(|| "Usage: ghub family local-options (--body '<json>' | --file <path>)".to_string())?;
+            Ok(Command::HttpCall {
+                method: HttpMethod::Post,
+                path: "/api/family/local-options".to_string(),
+                body: Some(body),
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        _ => Err("Usage: ghub family [state | board | sync | create | preview-invite | join | invite | rules | webhook-test | member | remove | report-preview | local-options]".to_string()),
     }
 }
 
@@ -330,7 +1007,19 @@ fn parse_sync_args(rest: &[String]) -> Result<Command, String> {
                 },
             })
         }
-        _ => Err("Usage: ghub sync [info | run [--full-usage]]".to_string()),
+        "configure" => {
+            let body = read_json_flag_or_file(&rest[1..], "--body", "--file")?
+                .ok_or_else(|| "Usage: ghub sync configure (--body '<json>' | --file <path>)".to_string())?;
+            Ok(Command::HttpCall {
+                method: HttpMethod::Post,
+                path: "/api/peer_sync/configure".to_string(),
+                body: Some(body),
+                out_file: None,
+                raw_field: None,
+                redact: true,
+            })
+        }
+        _ => Err("Usage: ghub sync [info | run [--full-usage] | configure --body '<json>']".to_string()),
     }
 }
 
@@ -359,15 +1048,31 @@ GLOBAL OPTIONS:
 
 SUBCOMMANDS:
   status                         Overview of daemon health, active slots, and account pool
-  accounts [--refresh]           List accounts ordered by health/quota score
+  accounts [SUBCMD]              list [--refresh] | recheck <e> | import <file|-> | export | remove <e>
+                                 migrate | link <e> [--force] | links-batch [--kind all|validation|appeal]
+  proxy <SUBCMD>                 set <email> <url|direct|clear> | test [url]
   quota [--refresh]              Show detailed 5h / 7d / Claude / Argon quota matrix
   slots                          List desktop primary/isolated slots and PID status
   switch <slot> <email>          Switch target slot to <email> [--no-restart] [--force]
+  switch-log [--limit N]         View account switch & drift audit events
+  launch <email>                 Launch an isolated desktop slot for <email>
+  cli [SUBCMD]                   status | switch <e> [--restart-conv <id>] | shared-server <on|off>
+                                 slots | slot-prep <slot> <email>
+  totp [SUBCMD]                  list [--reveal] | code <target> | add --name <n> --secret <s>
+                                 delete <id> | account <e> | account-set <e> --secret <s>
   usage [OPTIONS]                Token & cost accounting (--cycle | --day YYYY-MM-DD | --days N)
                                  Optional: --account <email> --refresh --pooled
+  reset-marker <SUBCMD>          add <email|global> [--ts <unix>] [--note <t>] | delete <id>
   requests [OPTIONS]             Recent conversation steps (--limit N --account <email> --model <m>)
-  family [state|board|sync]      Query or sync self-hosted family governance (board accepts --group <id>)
-  sync [info|run [--full-usage]] Show E2EE peer sync status or trigger bidirectional sync
+  import-history                 Import legacy local usage history
+  family [SUBCMD]                state | board | sync | create | preview-invite | join | invite
+                                 rules | webhook-test | member | remove | report-preview | local-options
+  sync [SUBCMD]                  info | run [--full-usage] | configure --body '<json>'
+  warmup [status|run]            Inspect or trigger 7d weekly warmup scheduler
+  orca [accounts|sync]           Inspect or sync Orca provider accounts
+  update [status|check|install]  Inspect, check, or stage GravityHub updates
+  settings [SUBCMD]              get [--reveal] | set (--json '<obj>' | --file <path>)
+  api <GET|POST> <path>          Call any local daemon endpoint directly (--json '<obj>' | --file <path>)
   doctor                         Diagnose local daemon, ~/.gravityhub store, locks & updates"
     );
 }
@@ -927,6 +1632,37 @@ async fn run_command(opts: GlobalOpts, cmd: Command) -> Result<(), String> {
                 return Err("Daemon health check failed".to_string());
             }
         }
+        Command::HttpCall {
+            method,
+            path,
+            body,
+            out_file,
+            raw_field,
+            redact,
+        } => {
+            let val = match method {
+                HttpMethod::Get => get_json(&client, base, &path).await?,
+                HttpMethod::Post => {
+                    post_json(&client, base, &path, body.unwrap_or_else(|| json!({}))).await?
+                }
+            };
+            if let (Some(dest), Some(field)) = (out_file, raw_field) {
+                let text = val
+                    .get(&field)
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| serde_json::to_string_pretty(&val).unwrap_or_default());
+                std::fs::write(&dest, text).map_err(|e| format!("Failed writing {dest}: {e}"))?;
+                println!("{}", json!({ "ok": true, "saved_to": dest }));
+            } else {
+                let rendered = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+                if redact {
+                    println!("{}", redact_sensitive_text(&rendered));
+                } else {
+                    println!("{rendered}");
+                }
+            }
+        }
         Command::Help | Command::Version => {}
     }
 
@@ -1045,5 +1781,21 @@ mod tests {
             redact_sensitive_text("{\"a\":\"1//secret_abc-123\",\"b\":42}"),
             "{\"a\":\"1//<redacted>\",\"b\":42}"
         );
+    }
+
+    #[test]
+    fn test_extended_gui_parity_commands_parse() {
+        assert!(parse_cli_args(&svec(&["proxy", "set", "alex@example.dev", "socks5h://127.0.0.1:1080"])).is_ok());
+        assert!(parse_cli_args(&svec(&["proxy", "set", "alex@example.dev", "clear"])).is_ok());
+        assert!(parse_cli_args(&svec(&["cli", "switch", "alex@example.dev", "--restart-conv", "abc-123"])).is_ok());
+        assert!(parse_cli_args(&svec(&["cli", "shared-server", "on"])).is_ok());
+        assert!(parse_cli_args(&svec(&["totp", "code", "alex@example.dev"])).is_ok());
+        assert!(parse_cli_args(&svec(&["family", "member", "--group", "g1", "--member", "m1", "--body", "{\"gemini_share_pct\":30}"])).is_ok());
+        assert!(parse_cli_args(&svec(&["settings", "get"])).is_ok());
+        assert!(parse_cli_args(&svec(&["warmup", "status"])).is_ok());
+        assert!(parse_cli_args(&svec(&["update", "check"])).is_ok());
+        assert!(parse_cli_args(&svec(&["orca", "accounts"])).is_ok());
+        assert!(parse_cli_args(&svec(&["api", "GET", "/api/health"])).is_ok());
+        assert!(parse_cli_args(&svec(&["api", "GET", "relative-bad"])).is_err());
     }
 }

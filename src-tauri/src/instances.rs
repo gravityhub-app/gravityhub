@@ -439,16 +439,36 @@ pub fn discover_language_servers() -> Vec<LanguageServerProc> {
 
 #[cfg(not(target_os = "windows"))]
 fn find_listening_port_unix(pid: u32) -> Option<u16> {
-    let out = Command::new("lsof")
+    if let Ok(out) = Command::new("lsof")
         .args(["-nP", "-a", "-p", &pid.to_string(), "-iTCP", "-sTCP:LISTEN"])
         .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let re = regex::Regex::new(r":(\d+)\s+\(LISTEN\)").ok()?;
-    for line in text.lines() {
-        if let Some(cap) = re.captures(line) {
-            if let Some(port) = cap.get(1).and_then(|m| m.as_str().parse::<u16>().ok()) {
-                return Some(port);
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        if let Ok(re) = regex::Regex::new(r":(\d+)\s+\(LISTEN\)") {
+            for line in text.lines() {
+                if let Some(cap) = re.captures(line) {
+                    if let Some(port) = cap.get(1).and_then(|m| m.as_str().parse::<u16>().ok()) {
+                        return Some(port);
+                    }
+                }
+            }
+        }
+    }
+    // Linux fallback using `ss -tlnp` when `lsof` is absent
+    #[cfg(target_os = "linux")]
+    if let Ok(out) = Command::new("ss").args(["-tlnp"]).output() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let pid_marker = format!("pid={pid},");
+        let pid_marker_end = format!("pid={pid})");
+        if let Ok(re) = regex::Regex::new(r":(\d+)\s") {
+            for line in text.lines() {
+                if line.contains(&pid_marker) || line.contains(&pid_marker_end) {
+                    if let Some(cap) = re.captures(line) {
+                        if let Some(port) = cap.get(1).and_then(|m| m.as_str().parse::<u16>().ok()) {
+                            return Some(port);
+                        }
+                    }
+                }
             }
         }
     }
@@ -480,7 +500,13 @@ pub fn discover_windows_and_language_servers() -> (HashMap<String, (u32, Option<
         }
         let cmd = parts.next().unwrap_or("");
 
-        if cmd.contains("Antigravity.app/Contents/MacOS") && !cmd.contains("--type=") {
+        let is_desktop_bin = (cmd.contains("Antigravity.app/Contents/MacOS")
+            || cmd.contains("/Antigravity")
+            || cmd.contains("/antigravity "))
+            && !cmd.contains("--type=")
+            && !cmd.contains("gravityhub")
+            && !cmd.contains("language_server");
+        if is_desktop_bin {
             let slot_id = re_slot
                 .captures(cmd)
                 .and_then(|c| c.get(1))

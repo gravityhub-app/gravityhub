@@ -834,7 +834,7 @@ async fn api_migrate(State(state): State<Arc<SharedState>>) -> Json<Value> {
         Ok(res) => {
             if res.imported > 0 {
                 let st = state.clone();
-                tauri::async_runtime::spawn(async move {
+                crate::runtime::spawn(async move {
                     crate::daemon::run_silent_tos_and_quota_check(st.clone()).await;
                     let _ = crate::daemon::refresh_instances_cache(&st).await;
                 });
@@ -1662,8 +1662,282 @@ async fn api_family_deploy_cloudflare(Json(body): Json<Value>) -> (StatusCode, J
     }
 }
 
-pub fn spawn_http_bridge(state: Arc<SharedState>, app_handle: tauri::AppHandle, port: u16) {
-    tauri::async_runtime::spawn(async move {
+async fn api_totp_list(Query(q): Query<HashMap<String, String>>) -> (StatusCode, Json<Value>) {
+    let reveal = q
+        .get("reveal")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    match crate::totp_store::list_items() {
+        Ok(items) => {
+            let out: Vec<Value> = items
+                .into_iter()
+                .map(|it| {
+                    let (code, rem) = crate::totp_code::generate_totp_now(&it.secret)
+                        .unwrap_or_else(|_| ("------".to_string(), 0));
+                    let mut obj = json!({
+                        "id": it.id,
+                        "name": it.name,
+                        "issuer": it.issuer,
+                        "code": code,
+                        "remaining_secs": rem,
+                        "has_backup_codes": !it.backup_codes.trim().is_empty(),
+                        "created_at": it.created_at,
+                    });
+                    if reveal {
+                        obj["secret"] = json!(it.secret);
+                        obj["backup_codes"] = json!(it.backup_codes);
+                    }
+                    obj
+                })
+                .collect();
+            (StatusCode::OK, Json(json!({ "ok": true, "count": out.len(), "items": out })))
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))),
+    }
+}
+
+async fn api_totp_save(Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let issuer = body.get("issuer").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let secret = body.get("secret").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let backup = body
+        .get("backup_codes")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if let Err(e) = crate::totp_code::generate_totp_now(&secret) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e })));
+    }
+    match crate::totp_store::add_or_update_item(name, issuer, secret, backup) {
+        Ok(it) => {
+            let (code, rem) = crate::totp_code::generate_totp_now(&it.secret)
+                .unwrap_or_else(|_| ("------".to_string(), 0));
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "item": {
+                        "id": it.id,
+                        "name": it.name,
+                        "issuer": it.issuer,
+                        "code": code,
+                        "remaining_secs": rem,
+                        "created_at": it.created_at,
+                    }
+                })),
+            )
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))),
+    }
+}
+
+async fn api_totp_delete(Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
+    let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if id.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "缺少 id" })));
+    }
+    match crate::totp_store::delete_item(id) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "id": id }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))),
+    }
+}
+
+async fn api_totp_code(
+    State(state): State<Arc<SharedState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> (StatusCode, Json<Value>) {
+    let target = q.get("target").map(|s| s.trim()).unwrap_or("");
+    if target.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "缺少 target 参数" })));
+    }
+    let tl = target.to_lowercase();
+    // Check vault accounts first (by email)
+    if let Some(acc) = state
+        .vault
+        .lock()
+        .await
+        .accounts
+        .iter()
+        .find(|a| a.email.trim().to_lowercase() == tl)
+        .cloned()
+    {
+        if let Some(sec) = acc.totp_secret.as_deref().filter(|s| !s.trim().is_empty()) {
+            return match crate::totp_code::generate_totp_now(sec) {
+                Ok((code, rem)) => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": true,
+                        "source": "account",
+                        "target": acc.email,
+                        "code": code,
+                        "remaining_secs": rem,
+                    })),
+                ),
+                Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))),
+            };
+        }
+    }
+    // Check standalone TOTP store (by id or name)
+    if let Ok(items) = crate::totp_store::list_items() {
+        if let Some(it) = items
+            .into_iter()
+            .find(|x| x.id == target || x.name.to_lowercase() == tl || x.name.to_lowercase().contains(&tl))
+        {
+            return match crate::totp_code::generate_totp_now(&it.secret) {
+                Ok((code, rem)) => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": true,
+                        "source": "standalone",
+                        "id": it.id,
+                        "target": it.name,
+                        "issuer": it.issuer,
+                        "code": code,
+                        "remaining_secs": rem,
+                    })),
+                ),
+                Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))),
+            };
+        }
+    }
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "ok": false, "error": format!("未找到 {target} 的 2FA 配置") })),
+    )
+}
+
+async fn api_totp_account_get(
+    State(state): State<Arc<SharedState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> (StatusCode, Json<Value>) {
+    let email = q.get("email").map(|s| s.trim().to_lowercase()).unwrap_or_default();
+    let reveal = q
+        .get("reveal")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let guard = state.vault.lock().await;
+    let Some(acc) = guard.accounts.iter().find(|a| a.email.trim().to_lowercase() == email) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "账号不存在" })));
+    };
+    let has_secret = acc.totp_secret.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+    let (code, rem) = acc
+        .totp_secret
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| crate::totp_code::generate_totp_now(s).ok())
+        .map(|(c, r)| (Some(c), Some(r)))
+        .unwrap_or((None, None));
+    let mut obj = json!({
+        "ok": true,
+        "email": acc.email,
+        "has_secret": has_secret,
+        "has_backup_codes": acc.backup_codes.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
+        "code": code,
+        "remaining_secs": rem,
+    });
+    if reveal {
+        obj["totp_secret"] = json!(acc.totp_secret.clone().unwrap_or_default());
+        obj["backup_codes"] = json!(acc.backup_codes.clone().unwrap_or_default());
+    }
+    (StatusCode::OK, Json(obj))
+}
+
+async fn api_totp_account_set(
+    State(state): State<Arc<SharedState>>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let email = body.get("email").and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase();
+    let secret = body.get("totp_secret").or_else(|| body.get("secret")).and_then(|v| v.as_str()).map(|s| s.trim().to_string());
+    let backup = body.get("backup_codes").and_then(|v| v.as_str()).map(|s| s.trim().to_string());
+    if let Some(ref s) = secret {
+        if !s.is_empty() {
+            if let Err(e) = crate::totp_code::generate_totp_now(s) {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e })));
+            }
+        }
+    }
+    let mut guard = state.vault.lock().await;
+    let Some(acc) = guard.accounts.iter_mut().find(|a| a.email.trim().to_lowercase() == email) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "账号不存在" })));
+    };
+    if let Some(s) = secret {
+        acc.totp_secret = if s.is_empty() { None } else { Some(s) };
+    }
+    if let Some(b) = backup {
+        acc.backup_codes = if b.is_empty() { None } else { Some(b) };
+    }
+    if let Err(e) = vault::save_vault(&guard) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e })));
+    }
+    (StatusCode::OK, Json(json!({ "ok": true, "email": email })))
+}
+
+async fn api_settings_get(
+    State(state): State<Arc<SharedState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let reveal = q
+        .get("reveal")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let s = state.settings.lock().await.clone();
+    let mut v = serde_json::to_value(&s).unwrap_or_else(|_| json!({}));
+    if !reveal {
+        if let Some(obj) = v.as_object_mut() {
+            if obj.get("oauth_client_secret").and_then(|x| x.as_str()).map(|x| !x.is_empty()).unwrap_or(false) {
+                obj.insert("oauth_client_secret".to_string(), json!("***"));
+            }
+        }
+        if let Some(ps) = v.get_mut("peer_sync").and_then(|x| x.as_object_mut()) {
+            for k in ["local_sync_code", "peer_sync_code", "cloud_sync_code"] {
+                if ps.get(k).and_then(|x| x.as_str()).map(|x| !x.is_empty()).unwrap_or(false) {
+                    ps.insert(k.to_string(), json!("***"));
+                }
+            }
+        }
+        if let Some(up) = v.get_mut("update").and_then(|x| x.as_object_mut()) {
+            if up.get("auth_token").and_then(|x| x.as_str()).map(|x| !x.is_empty()).unwrap_or(false) {
+                up.insert("auth_token".to_string(), json!("***"));
+            }
+        }
+    }
+    Json(json!({ "ok": true, "settings": v }))
+}
+
+fn merge_json_object(dst: &mut Value, patch: &Value) {
+    if let (Some(d), Some(p)) = (dst.as_object_mut(), patch.as_object()) {
+        for (k, v) in p {
+            if v.is_object() && d.get(k).map(|x| x.is_object()).unwrap_or(false) {
+                if let Some(dv) = d.get_mut(k) {
+                    merge_json_object(dv, v);
+                    continue;
+                }
+            }
+            d.insert(k.clone(), v.clone());
+        }
+    }
+}
+
+async fn api_settings_set(
+    State(state): State<Arc<SharedState>>,
+    Json(patch): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let mut s = state.settings.lock().await;
+    let mut cur = serde_json::to_value(&*s).unwrap_or_else(|_| json!({}));
+    merge_json_object(&mut cur, &patch);
+    let parsed: crate::models::AppSettings = match serde_json::from_value(cur) {
+        Ok(val) => val,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": format!("设置字段无效: {e}") }))),
+    };
+    if let Err(e) = vault::save_settings(&parsed) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e })));
+    }
+    *s = parsed;
+    (StatusCode::OK, Json(json!({ "ok": true, "message": "设置已保存" })))
+}
+
+pub fn spawn_http_bridge(state: Arc<SharedState>, app_handle: crate::runtime::AppHandle, port: u16) {
+    crate::runtime::spawn(async move {
         let app_for_show = app_handle.clone();
         let app_for_quit = app_handle.clone();
         let app_for_relaunch = app_handle.clone();
@@ -1680,7 +1954,7 @@ pub fn spawn_http_bridge(state: Arc<SharedState>, app_handle: tauri::AppHandle, 
                     let h = app_for_show.clone();
                     async move {
                         crate::reveal_main_window(&h);
-                        Json(json!({ "ok": true }))
+                        Json(json!({ "ok": !crate::runtime::is_headless() }))
                     }
                 }),
             )
@@ -1690,7 +1964,7 @@ pub fn spawn_http_bridge(state: Arc<SharedState>, app_handle: tauri::AppHandle, 
                     let h = app_for_quit.clone();
                     let sd = shutdown_for_quit.clone();
                     async move {
-                        tauri::async_runtime::spawn(async move {
+                        crate::runtime::spawn(async move {
                             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                             sd.notify_waiters();
                             tokio::time::sleep(std::time::Duration::from_millis(40)).await;
@@ -1718,7 +1992,7 @@ pub fn spawn_http_bridge(state: Arc<SharedState>, app_handle: tauri::AppHandle, 
                             .unwrap_or(false);
                         match crate::prepare_staged_update_for_relaunch(apply_staged) {
                             Ok((launch_exe, swapped)) => {
-                                tauri::async_runtime::spawn(async move {
+                                crate::runtime::spawn(async move {
                                     tokio::time::sleep(std::time::Duration::from_millis(90)).await;
                                     sd.notify_waiters();
                                     tokio::time::sleep(std::time::Duration::from_millis(60)).await;
@@ -1779,7 +2053,13 @@ pub fn spawn_http_bridge(state: Arc<SharedState>, app_handle: tauri::AppHandle, 
             .route("/api/usage/cycles", get(api_usage_cycles))
             .route("/api/usage/reset-marker", post(api_usage_add_reset_marker))
             .route("/api/usage/reset-marker/delete", post(api_usage_delete_reset_marker))
-            .route("/api/import_history", post(api_import_history));
+            .route("/api/import_history", post(api_import_history))
+            .route("/api/totp", get(api_totp_list))
+            .route("/api/totp/save", post(api_totp_save))
+            .route("/api/totp/delete", post(api_totp_delete))
+            .route("/api/totp/code", get(api_totp_code))
+            .route("/api/totp/account", get(api_totp_account_get).post(api_totp_account_set))
+            .route("/api/settings", get(api_settings_get).post(api_settings_set));
 
 
         let app = app
