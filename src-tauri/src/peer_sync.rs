@@ -31,6 +31,10 @@ static CLOUD_SEEN_PEERS: Lazy<Mutex<HashMap<String, i64>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 static CLOUD_LAST_UPLOAD_SIG: Lazy<Mutex<HashMap<String, String>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+static CLOUD_IDLE_WATERMARK: Lazy<Mutex<HashMap<String, (i64, String)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+const CLOUD_IDLE_POLL_INTERVAL_SECS: i64 = 1800;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -556,6 +560,72 @@ struct CloudDeviceMeta {
     pub updated_at: i64,
 }
 
+fn compute_accounts_sig(accounts: &[AccountRecord], deleted: &HashMap<String, i64>) -> String {
+    let mut sig_hasher = Sha256::new();
+    for a in accounts {
+        sig_hasher.update(a.email.as_bytes());
+        sig_hasher.update(b":");
+        sig_hasher.update(a.refresh_token.as_bytes());
+        sig_hasher.update(b":");
+        sig_hasher.update(a.totp_secret.as_deref().unwrap_or("").as_bytes());
+        sig_hasher.update(b";");
+    }
+    let mut del_keys: Vec<(&String, &i64)> = deleted.iter().collect();
+    del_keys.sort_by(|a, b| a.0.cmp(b.0));
+    for (em, ts) in del_keys {
+        sig_hasher.update(b"DEL:");
+        sig_hasher.update(em.as_bytes());
+        sig_hasher.update(b"=");
+        sig_hasher.update(ts.to_string().as_bytes());
+        sig_hasher.update(b";");
+    }
+    format!("{:x}", sig_hasher.finalize())
+}
+
+pub async fn should_poll_cloud_relay_auto(state: &Arc<SharedState>, now: i64) -> bool {
+    let cfg = state.settings.lock().await.peer_sync.clone();
+    let sync_code = cfg.cloud_sync_code.trim().to_string();
+    let device_id = cfg.device_id.trim().to_string();
+    if sync_code.is_empty() || device_id.is_empty() {
+        return true;
+    }
+    let Ok(bucket_id) = derive_cloud_bucket_id(&sync_code) else {
+        return true;
+    };
+    let key = format!("{bucket_id}:{device_id}");
+    let prev = CLOUD_IDLE_WATERMARK
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&key).cloned());
+    let Some((last_ts, prev_sig)) = prev else {
+        return true;
+    };
+    if now.saturating_sub(last_ts) >= CLOUD_IDLE_POLL_INTERVAL_SECS {
+        return true;
+    }
+    let acc_sig = if cfg.sync_accounts {
+        let guard = state.vault.lock().await;
+        let healthy: Vec<AccountRecord> = guard
+            .accounts
+            .iter()
+            .filter(|a| is_healthy_account(a))
+            .cloned()
+            .collect();
+        compute_accounts_sig(&healthy, &guard.deleted_emails)
+    } else {
+        String::new()
+    };
+    let (cnt, max_ts) = if cfg.sync_usage {
+        tokio::task::spawn_blocking(usage_tracker::quick_usage_watermark)
+            .await
+            .unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
+    let cur_sig = format!("{acc_sig}|{cnt}|{max_ts}");
+    cur_sig != prev_sig
+}
+
 /// Zero-knowledge Cloudflare Worker + KV encrypted relay sync (works over any internet connection,
 /// even when peer devices are offline at different times; relay server only stores opaque AES-256-GCM blobs).
 pub async fn run_cloud_relay_sync(
@@ -714,25 +784,7 @@ pub async fn run_cloud_relay_sync(
     let total_local_events = local_usage.events.len();
     let total_local_accounts = local_accounts.len();
     let max_ev_ts = local_usage.events.iter().map(|e| e.1).max().unwrap_or(0);
-    let mut sig_hasher = Sha256::new();
-    for a in &local_accounts {
-        sig_hasher.update(a.email.as_bytes());
-        sig_hasher.update(b":");
-        sig_hasher.update(a.refresh_token.as_bytes());
-        sig_hasher.update(b":");
-        sig_hasher.update(a.totp_secret.as_deref().unwrap_or("").as_bytes());
-        sig_hasher.update(b";");
-    }
-    let mut del_keys: Vec<(&String, &i64)> = local_deleted.iter().collect();
-    del_keys.sort_by(|a, b| a.0.cmp(b.0));
-    for (em, ts) in del_keys {
-        sig_hasher.update(b"DEL:");
-        sig_hasher.update(em.as_bytes());
-        sig_hasher.update(b"=");
-        sig_hasher.update(ts.to_string().as_bytes());
-        sig_hasher.update(b";");
-    }
-    let acc_sig = format!("{:x}", sig_hasher.finalize());
+    let acc_sig = compute_accounts_sig(&local_accounts, &local_deleted);
     let local_sig = format!("{acc_sig}|{total_local_accounts}|{total_local_events}|{max_ev_ts}");
     let self_sig_key = format!("{bucket_id}:{device_id}");
 
@@ -773,10 +825,23 @@ pub async fn run_cloud_relay_sync(
             return Err(format!("云端保存失败 ({}): {}", status.as_u16(), txt));
         }
         if let Ok(mut map) = CLOUD_LAST_UPLOAD_SIG.lock() {
-            map.insert(self_sig_key, local_sig);
+            map.insert(self_sig_key.clone(), local_sig);
         }
         format!("已上传加密快照 ({upload_kb:.1} KB)")
     };
+    let quick_wm = if cfg.sync_usage {
+        tokio::task::spawn_blocking(usage_tracker::quick_usage_watermark)
+            .await
+            .unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
+    if let Ok(mut wm_map) = CLOUD_IDLE_WATERMARK.lock() {
+        wm_map.insert(
+            self_sig_key,
+            (now, format!("{acc_sig}|{}|{}", quick_wm.0, quick_wm.1)),
+        );
+    }
 
     let peer_note = if skipped_unchanged_peers > 0 {
         format!("发现 {synced_peers} 台关联设备（{skipped_unchanged_peers} 台无更新跳过下载）")

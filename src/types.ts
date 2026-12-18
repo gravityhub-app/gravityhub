@@ -469,6 +469,24 @@ export interface UsageRequestItem {
   cost_usd: number;
 }
 
+export interface AgyCliProcessInfo {
+  pid: number;
+  conversation_id: string | null;
+  command_hint: string;
+}
+
+export interface AgyCliStatus {
+  installed: boolean;
+  exe_path: string | null;
+  email: string | null;
+  shared_server_enabled: boolean;
+  shared_server_running: boolean;
+  shared_server_pid: number | null;
+  running_count: number;
+  processes: AgyCliProcessInfo[];
+  recent_conversation_id: string | null;
+}
+
 export interface DashboardSnapshot {
   accounts: AccountView[];
   instances: InstanceInfo[];
@@ -480,6 +498,7 @@ export interface DashboardSnapshot {
   weekly_warmup_runtime?: WeeklyWarmupRuntime;
   app_version?: string;
   update_status?: UpdateStatus;
+  agy_cli?: AgyCliStatus;
 }
 
 export interface FamilyRules {

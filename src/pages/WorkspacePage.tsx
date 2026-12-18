@@ -23,6 +23,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Terminal,
   Trash2,
   UserPlus,
   X,
@@ -196,6 +197,8 @@ export function WorkspacePage({
     const saved = window.localStorage.getItem('gravityhub-account-view');
     return saved === 'list' ? 'list' : 'grid';
   });
+  const [cliTargetEmail, setCliTargetEmail] = useState<string>('');
+  const [cliBusy, setCliBusy] = useState<boolean>(false);
 
   const markCopiedKey = (key: string) => {
     setCopiedLinkKey(key);
@@ -410,6 +413,46 @@ export function WorkspacePage({
     }
     return map;
   }, [snapshot.accounts]);
+
+  const effectiveCliTarget = useMemo(() => {
+    if (
+      cliTargetEmail &&
+      healthyAccounts.some((a) => a.email.toLowerCase() === cliTargetEmail.toLowerCase())
+    ) {
+      return cliTargetEmail;
+    }
+    return snapshot.agy_cli?.email || healthyAccounts[0]?.email || '';
+  }, [cliTargetEmail, healthyAccounts, snapshot.agy_cli?.email]);
+
+  const handleSwitchCliAccount = async (restartConvId?: string) => {
+    if (!effectiveCliTarget) {
+      onNotify('请先添加并选择可用账号');
+      return;
+    }
+    setCliBusy(true);
+    try {
+      const msg = await api.switchAgyCliAccount(effectiveCliTarget, restartConvId);
+      onNotify(msg);
+      await onRefreshDashboard();
+    } catch (err) {
+      onNotify(`切换 CLI 账号失败: ${String(err)}`);
+    } finally {
+      setCliBusy(false);
+    }
+  };
+
+  const handleToggleCliSharedServer = async (enabled: boolean) => {
+    setCliBusy(true);
+    try {
+      const msg = await api.setAgySharedServerEnv(enabled);
+      onNotify(msg);
+      await onRefreshDashboard();
+    } catch (err) {
+      onNotify(`修改 CLI 模式失败: ${String(err)}`);
+    } finally {
+      setCliBusy(false);
+    }
+  };
 
   const summary = useMemo(() => {
     const valid = healthyAccounts.filter((a) => a.quota);
@@ -1004,6 +1047,167 @@ export function WorkspacePage({
             </div>
           ))}
         </div>
+        )}
+
+        {/* Antigravity CLI Status & Orchestration Strip */}
+        {snapshot.agy_cli?.installed && (
+          <div
+            className="sub-card"
+            style={{
+              marginTop: 10,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                flexWrap: 'wrap',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
+                <Terminal size={14} color="var(--accent-primary)" />
+                <span style={{ fontWeight: 600, fontSize: 13 }}>Antigravity CLI</span>
+                <span className={`badge ${snapshot.agy_cli.shared_server_enabled ? 'badge-info' : 'badge-neutral'}`}>
+                  {snapshot.agy_cli.shared_server_enabled ? '共享服务热切' : '独立进程模式'}
+                </span>
+                <span className={`badge ${snapshot.agy_cli.running_count > 0 ? 'badge-ok' : 'badge-neutral'}`}>
+                  {snapshot.agy_cli.running_count > 0
+                    ? `${snapshot.agy_cli.running_count} 个终端运行中`
+                    : '未运行'}
+                </span>
+                <span
+                  style={{
+                    fontSize: 12.5,
+                    color: 'var(--text-primary)',
+                    fontWeight: 500,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {snapshot.agy_cli.email || '未登录账号'}
+                </span>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <label
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
+                    fontSize: 12,
+                    color: 'var(--text-secondary)',
+                    cursor: cliBusy ? 'not-allowed' : 'pointer',
+                  }}
+                  title="开启后新开终端将启用共享服务，切换账号可原地热重启生效"
+                >
+                  <input
+                    type="checkbox"
+                    checked={snapshot.agy_cli.shared_server_enabled}
+                    disabled={cliBusy}
+                    onChange={(e) => handleToggleCliSharedServer(e.target.checked)}
+                  />
+                  <span>共享服务模式（热切）</span>
+                </label>
+
+                {healthyAccounts.length > 0 && (
+                  <>
+                    <select
+                      className="input"
+                      style={{ height: 28, fontSize: 12, width: 'auto', maxWidth: 210, padding: '0 8px' }}
+                      value={effectiveCliTarget}
+                      disabled={cliBusy}
+                      onChange={(e) => setCliTargetEmail(e.target.value)}
+                    >
+                      {healthyAccounts.map((a) => (
+                        <option key={a.email} value={a.email}>
+                          {a.email}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={cliBusy || !effectiveCliTarget}
+                      onClick={() => handleSwitchCliAccount()}
+                    >
+                      <ArrowRightLeft size={12} />
+                      <span>{cliBusy ? '切换中...' : '切换 CLI 账号'}</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {(snapshot.agy_cli.processes.length > 0 || snapshot.agy_cli.recent_conversation_id) && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 11.5 }}>
+                {snapshot.agy_cli.processes.map((proc) => (
+                  <div
+                    key={proc.pid}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      padding: '3px 8px',
+                      borderRadius: 6,
+                      background: 'var(--bg-muted)',
+                      border: '1px solid var(--border-subtle)',
+                    }}
+                  >
+                    <span className="mono" style={{ color: 'var(--text-secondary)' }}>
+                      PID {proc.pid}
+                      {proc.conversation_id ? ` · ${proc.conversation_id.slice(0, 8)}` : ''}
+                    </span>
+                    {!snapshot.agy_cli?.shared_server_enabled && proc.conversation_id && healthyAccounts.length > 0 && (
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ height: 22, padding: '0 6px', fontSize: 11 }}
+                        disabled={cliBusy || !effectiveCliTarget}
+                        title={`写入 ${effectiveCliTarget} 并使用 --conversation=${proc.conversation_id} 重连该终端`}
+                        onClick={() => handleSwitchCliAccount(proc.conversation_id!)}
+                      >
+                        <RefreshCw size={11} />
+                        <span>换号并续聊</span>
+                      </button>
+                    )}
+                  </div>
+                ))}
+                {snapshot.agy_cli.processes.length === 0 && snapshot.agy_cli.recent_conversation_id && healthyAccounts.length > 0 && (
+                  <div
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      padding: '3px 8px',
+                      borderRadius: 6,
+                      background: 'var(--bg-muted)',
+                      border: '1px solid var(--border-subtle)',
+                    }}
+                  >
+                    <span className="mono" style={{ color: 'var(--text-muted)' }}>
+                      最近会话 · {snapshot.agy_cli.recent_conversation_id.slice(0, 8)}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ height: 22, padding: '0 6px', fontSize: 11 }}
+                      disabled={cliBusy || !effectiveCliTarget}
+                      onClick={() => handleSwitchCliAccount(snapshot.agy_cli!.recent_conversation_id!)}
+                    >
+                      <Play size={11} />
+                      <span>换号并重连</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         )}
       </section>
 

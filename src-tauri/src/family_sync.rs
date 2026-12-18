@@ -129,8 +129,12 @@ pub struct FamilyLockStateFile {
 type BucketWatermark = (u64, u64, u64, u64, i64);
 
 const MANUAL_SYNC_COOLDOWN_SECS: i64 = 30;
-const IDLE_HEARTBEAT_INTERVAL_SECS: i64 = 1800;
+const ACTIVE_SYNC_INTERVAL_SECS: i64 = 1200; // 20m active sync floor
+const IDLE_HEARTBEAT_INTERVAL_SECS: i64 = 3600; // 60m idle heartbeat floor
 const LIMIT_BACKOFF_SECS: i64 = 1800;
+const BUDGET_MAX_PER_1H: usize = 2;
+const BUDGET_MAX_PER_12H: usize = 12;
+const BUDGET_MAX_PER_24H: usize = 24;
 
 #[derive(Debug, Clone, Default)]
 struct GroupSyncGuard {
@@ -151,6 +155,8 @@ static LAST_REPORTED_BUCKETS: Lazy<
 > = Lazy::new(|| RwLock::new(HashMap::new()));
 static GROUP_SYNC_GUARDS: Lazy<RwLock<HashMap<String, GroupSyncGuard>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
+static SYNC_BUDGET_CACHE: Lazy<RwLock<HashMap<String, Vec<i64>>>> =
+    Lazy::new(|| RwLock::new(load_sync_budget_from_disk()));
 
 fn bucket_watermark(b: &FamilyHourlyBucketRow) -> BucketWatermark {
     (
@@ -315,6 +321,52 @@ fn save_board_cache_to_disk(map: &HashMap<String, Value>) {
     let _ = write_private_json(&paths::family_board_cache_file(), map);
 }
 
+fn load_sync_budget_from_path(path: &std::path::Path) -> HashMap<String, Vec<i64>> {
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Ok(map) = serde_json::from_str::<HashMap<String, Vec<i64>>>(&raw) {
+            return map;
+        }
+    }
+    HashMap::new()
+}
+
+fn load_sync_budget_from_disk() -> HashMap<String, Vec<i64>> {
+    load_sync_budget_from_path(&paths::family_sync_budget_file())
+}
+
+fn save_sync_budget_to_disk(map: &HashMap<String, Vec<i64>>) {
+    let _ = write_private_json(&paths::family_sync_budget_file(), map);
+}
+
+fn check_sync_budget_window(history: &[i64], now: i64) -> bool {
+    let mut c1h = 0usize;
+    let mut c12h = 0usize;
+    let mut c24h = 0usize;
+    for &ts in history {
+        let age = now.saturating_sub(ts);
+        if ts <= now + 60 && age < 86_400 {
+            c24h += 1;
+            if age < 43_200 {
+                c12h += 1;
+            }
+            if age < 3_600 {
+                c1h += 1;
+            }
+        }
+    }
+    c1h < BUDGET_MAX_PER_1H && c12h < BUDGET_MAX_PER_12H && c24h < BUDGET_MAX_PER_24H
+}
+
+fn record_sync_budget_timestamp(
+    map: &mut HashMap<String, Vec<i64>>,
+    group_id: &str,
+    now: i64,
+) {
+    let list = map.entry(group_id.to_string()).or_default();
+    list.retain(|&ts| ts <= now + 60 && now.saturating_sub(ts) < 86_400);
+    list.push(now);
+}
+
 fn compute_report_payload_sig(payload: &Value) -> String {
     let active_state = payload
         .get("active_state")
@@ -345,21 +397,32 @@ fn compute_limit_backoff_until(now: i64) -> i64 {
 fn decide_background_sync(
     now: i64,
     guard: Option<&GroupSyncGuard>,
+    budget_history: Option<&[i64]>,
     payload_sig: &str,
     has_dirty_buckets: bool,
 ) -> bool {
+    if let Some(hist) = budget_history {
+        if !check_sync_budget_window(hist, now) {
+            return false;
+        }
+    }
     let Some(g) = guard else {
         return true;
     };
     if now < g.backoff_until {
         return false;
     }
-    if !has_dirty_buckets
-        && g.last_payload_sig == payload_sig
-        && g.last_sync_at > 0
-        && now - g.last_sync_at < IDLE_HEARTBEAT_INTERVAL_SECS
-    {
-        return false;
+    if g.last_sync_at > 0 {
+        let elapsed = now - g.last_sync_at;
+        if elapsed < ACTIVE_SYNC_INTERVAL_SECS {
+            return false;
+        }
+        if !has_dirty_buckets
+            && g.last_payload_sig == payload_sig
+            && elapsed < IDLE_HEARTBEAT_INTERVAL_SECS
+        {
+            return false;
+        }
     }
     true
 }
@@ -1120,16 +1183,22 @@ async fn sync_group_internal(
     let has_dirty_buckets = !sent_marks.is_empty();
 
     if !manual {
-        let should_run = GROUP_SYNC_GUARDS
-            .read()
-            .ok()
-            .map(|m| decide_background_sync(now_pre, m.get(group_id), &payload_sig, has_dirty_buckets))
-            .unwrap_or(true);
+        let should_run = {
+            let gm = GROUP_SYNC_GUARDS.read().ok();
+            let bm = SYNC_BUDGET_CACHE.read().ok();
+            let guard = gm.as_ref().and_then(|m| m.get(group_id));
+            let hist = bm.as_ref().and_then(|m| m.get(group_id).map(|v| v.as_slice()));
+            decide_background_sync(now_pre, guard, hist, &payload_sig, has_dirty_buckets)
+        };
         if !should_run {
             if let Some(cached) = get_cached_board(group_id) {
                 return Ok(cached);
             }
             return Err("后台处于低频保活或限额退避窗口，已跳过远端请求".to_string());
+        }
+        if let Ok(mut bm) = SYNC_BUDGET_CACHE.write() {
+            record_sync_budget_timestamp(&mut bm, group_id, now_pre);
+            save_sync_budget_to_disk(&bm);
         }
     }
 
@@ -2071,14 +2140,59 @@ mod tests {
             backoff_until: 0,
             last_manual_sync_at: 0,
         };
-        // Unchanged & idle within 30m -> skip
-        assert!(!decide_background_sync(10_600, Some(&g), "sig_same", false));
-        // Dirty buckets bypass idle delay immediately
-        assert!(decide_background_sync(10_600, Some(&g), "sig_same", true));
-        // Witness / state signature changed -> bypass immediately
-        assert!(decide_background_sync(10_600, Some(&g), "sig_changed", false));
-        // After 30m idle heartbeat interval -> allow
-        assert!(decide_background_sync(10_000 + IDLE_HEARTBEAT_INTERVAL_SECS, Some(&g), "sig_same", false));
+        // Within 20m active floor -> skip even when dirty or changed
+        assert!(!decide_background_sync(10_600, Some(&g), None, "sig_same", true));
+        assert!(!decide_background_sync(10_600, Some(&g), None, "sig_changed", false));
+        // After 20m active floor: idle unchanged still skips until 60m, dirty/changed bypasses
+        let at_25m = 10_000 + ACTIVE_SYNC_INTERVAL_SECS + 300;
+        assert!(!decide_background_sync(at_25m, Some(&g), None, "sig_same", false));
+        assert!(decide_background_sync(at_25m, Some(&g), None, "sig_same", true));
+        assert!(decide_background_sync(at_25m, Some(&g), None, "sig_changed", false));
+        // After 60m idle heartbeat interval -> allow
+        assert!(decide_background_sync(10_000 + IDLE_HEARTBEAT_INTERVAL_SECS, Some(&g), None, "sig_same", false));
+    }
+
+    #[test]
+    fn test_family_sync_hard_budget_limits_and_disk_roundtrip() {
+        assert_eq!(ACTIVE_SYNC_INTERVAL_SECS, 1200);
+        assert_eq!(IDLE_HEARTBEAT_INTERVAL_SECS, 3600);
+        assert_eq!(BUDGET_MAX_PER_1H, 2);
+        assert_eq!(BUDGET_MAX_PER_12H, 12);
+        assert_eq!(BUDGET_MAX_PER_24H, 24);
+
+        let now = 200_000i64;
+        let mut hist = vec![now - 100, now - 500];
+        // 2 requests within 1h -> blocked
+        assert!(!check_sync_budget_window(&hist, now));
+        assert!(!decide_background_sync(now, None, Some(&hist), "sig", true));
+
+        // 12 requests spread over 12h (outside last 1h) -> blocked by 12h cap
+        hist.clear();
+        for i in 1..=BUDGET_MAX_PER_12H {
+            hist.push(now - 3700 - (i as i64) * 600);
+        }
+        assert!(!check_sync_budget_window(&hist, now));
+
+        // 24 requests spread over 13h..23h -> blocked by 24h cap
+        hist.clear();
+        for i in 1..=BUDGET_MAX_PER_24H {
+            hist.push(now - 44_000 - (i as i64) * 100);
+        }
+        assert!(!check_sync_budget_window(&hist, now));
+
+        // Stale >24h entries pruned automatically upon record
+        let mut map = HashMap::new();
+        map.insert("fam_budget".to_string(), vec![now - 90_000]);
+        record_sync_budget_timestamp(&mut map, "fam_budget", now);
+        assert_eq!(map["fam_budget"], vec![now]);
+
+        let dir = std::env::temp_dir().join(format!("ghub_budget_test_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("family_sync_budget.json");
+        write_private_json(&file, &map).unwrap();
+        let loaded = load_sync_budget_from_path(&file);
+        assert_eq!(loaded.get("fam_budget"), Some(&vec![now]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2104,8 +2218,8 @@ mod tests {
             backoff_until: b2,
             last_manual_sync_at: now_early,
         };
-        assert!(!decide_background_sync(now_early + 600, Some(&g), "sig2", true));
-        assert!(decide_background_sync(b2, Some(&g), "sig2", true));
+        assert!(!decide_background_sync(now_early + 600, Some(&g), None, "sig2", true));
+        assert!(decide_background_sync(b2, Some(&g), None, "sig2", true));
     }
 
     #[test]

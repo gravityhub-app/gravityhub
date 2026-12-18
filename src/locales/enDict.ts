@@ -824,6 +824,21 @@ export const EXACT_EN: Record<string, string> = {
   '满周约': 'Weekly Est.',
   '或': 'or',
   '仅针对 7 天额度 100% 未计时的账号，随机错峰发 1 条极轻 Flash 请求点亮周倒计时（不碰 5h，单号 12h 强冷却）': 'Targets only 7-day 100% unstarted accounts: sends 1 tiny staggered Flash ping to start the weekly countdown (5h untouched; 12h per-account cooldown)',
+  '共享服务热切': 'Shared Server Hot-Swap',
+  '独立进程模式': 'Standalone Mode',
+  '共享服务模式（热切）': 'Shared Server (Hot-Swap)',
+  '开启后新开终端将启用共享服务，切换账号可原地热重启生效': 'New terminals will use the shared server so account switches hot-restart in place',
+  '切换 CLI 账号': 'Switch CLI',
+  '换号并续聊': 'Switch & Resume',
+  '换号并重连': 'Switch & Reconnect',
+  '请先添加并选择可用账号': 'Please add and select an available account first',
+  '调份额': 'Adjust Quota',
+  'Gemini 份额 %': 'Gemini Quota %',
+  'Claude 份额 %': 'Claude Quota %',
+  '保存份额': 'Save Quotas',
+  '已更新成员份额比例': 'Updated member quota shares',
+  '预览模式：已启用 AGY_ENABLE_SHARED_SERVER=1（新开终端生效）': 'Preview: Enabled AGY_ENABLE_SHARED_SERVER=1 (applies to new terminals)',
+  '预览模式：已关闭 AGY_ENABLE_SHARED_SERVER': 'Preview: Disabled AGY_ENABLE_SHARED_SERVER',
 };
 
 export const REGEX_EN: Array<[RegExp, (...args: string[]) => string]> = [
@@ -852,7 +867,7 @@ export const REGEX_EN: Array<[RegExp, (...args: string[]) => string]> = [
   [/^(\d+)\s*模型$/, (_, n) => `${n} models`],
   [/^(\d+)\s*个会话$/, (_, n) => `${n} sessions`],
   [/^(\d+)\s*项$/, (_, n) => `${n} items`],
-  [/^[（(]后台每\s*(\d+)\s*分钟自动对齐[）)]$/, (_, m) => ` (auto-aligned every ${m}m)`],
+  [/^[（(]后台每\s*(\d+)\s*分钟(?:自动|按需)对齐[）)]$/, (_, m) => ` (auto-aligned every ${m}m)`],
   [/^\/(\d+)\s*席位\)$/, (_, n) => `/${n} seats)`],
   [/^(\d+)d\s*共享池重置时间与管理员基准完全对齐（差值\s*(.+?)）$/, (_, d, diff) => `${d}d shared pool reset matches manager baseline (Δ${diff})`],
   [/^(\d+)天\s*共享池重置时间与管理员基准完全对齐（差值\s*(.+?)）$/, (_, d, diff) => `${d}d shared pool reset matches manager baseline (Δ${diff})`],
@@ -951,6 +966,14 @@ export const REGEX_EN: Array<[RegExp, (...args: string[]) => string]> = [
   [/^复制(.+?)链接$/, (_, l) => `Copy ${EXACT_EN[l.trim()] ?? l.trim()} URL`],
   [/^在浏览器中打开[:：]\s*(.+)$/, (_, u) => `Open in browser: ${u}`],
   [/^复制链接[:：]\s*(.+)$/, (_, u) => `Copy URL: ${u}`],
+  [/^(\d+)\s*个终端运行中$/, (_, n) => `${n} Terminal${n === '1' ? '' : 's'} Running`],
+  [/^最近会话\s*·\s*(.+)$/, (_, id) => `Recent · ${id}`],
+  [/^写入\s*(.+?)\s*并使用\s*--conversation=([^\s]+)\s*重连该终端$/, (_, e, id) => `Write ${e} and reconnect terminal via --conversation=${id}`],
+  [/^切换 CLI 账号失败:\s*(.+)$/, (_, err) => `Failed to switch CLI account: ${err}`],
+  [/^修改 CLI 模式失败:\s*(.+)$/, (_, err) => `Failed to update CLI mode: ${err}`],
+  [/^已更新\s*(.+?)\s*的份额配比$/, (_, name) => `Updated quota shares for ${name}`],
+  [/^预览模式：已切换 CLI 凭据至\s*(.+?)\s*并重连会话\s*(.+)$/, (_, e, id) => `Preview: Switched CLI credentials to ${e} and reconnected session ${id}`],
+  [/^预览模式：已切换 CLI 凭据至\s*(.+)$/, (_, e) => `Preview: Switched CLI credentials to ${e}`],
 ];
 
 // Ordered phrase replacements for multi-part sentences / inline spans containing variables

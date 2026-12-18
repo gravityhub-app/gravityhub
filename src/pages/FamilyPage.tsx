@@ -21,6 +21,7 @@ import {
   Send,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
   Unlock,
   UserPlus,
@@ -180,6 +181,9 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
   const [invPublicEndpoint, setInvPublicEndpoint] = useState('');
   const [generatedInvite, setGeneratedInvite] = useState<string>('');
   const [busyCmd, setBusyCmd] = useState<string | null>(null);
+  const [editingShareMemberId, setEditingShareMemberId] = useState<string | null>(null);
+  const [editGemShare, setEditGemShare] = useState<string>('20');
+  const [editClaShare, setEditClaShare] = useState<string>('20');
 
   // Rules editor state
   const [rulePolicy, setRulePolicy] = useState('warn_only');
@@ -772,7 +776,7 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
                 </span>
               </div>
               <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                最近同步：{fmtAgo(activeProfile.last_sync_at)}（后台每 10 分钟自动对齐）
+                最近同步：{fmtAgo(activeProfile.last_sync_at)}（后台每 20 分钟按需对齐）
               </span>
             </div>
 
@@ -1235,55 +1239,129 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
                     </div>
 
                     {/* Manager Quick Controls on Member Card */}
-                    {isManager && m.role !== 'manager' && (
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', paddingTop: 6, borderTop: '1px solid var(--border-subtle)' }}>
-                        <button
-                          type="button"
-                          className="btn"
-                          style={{ height: 26, fontSize: 11.5 }}
-                          disabled={busyCmd === `mem-${m.id}`}
-                          onClick={() =>
-                            handleMemberAction(
-                              m,
-                              { status: m.status === 'locked' ? 'active' : 'locked' },
-                              m.status === 'locked' ? `已解冻成员 ${m.display_name}` : `已手动冻结成员 ${m.display_name}`,
-                            )
-                          }
-                        >
-                          {m.status === 'locked' ? <Unlock size={12} /> : <Lock size={12} />}
-                          <span>{m.status === 'locked' ? '解冻' : '冻结'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="btn"
-                          style={{ height: 26, fontSize: 11.5 }}
-                          disabled={busyCmd === `mem-${m.id}`}
-                          onClick={() =>
-                            handleMemberAction(
-                              m,
-                              { reset_email_lock: true },
-                              `已重置 ${m.display_name} 的邮箱绑定锁`,
-                            )
-                          }
-                        >
-                          <span>重置锁号</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="btn"
-                          style={{ height: 26, fontSize: 11.5, color: 'var(--status-danger)' }}
-                          disabled={busyCmd === `mem-${m.id}`}
-                          onClick={() =>
-                            handleMemberAction(
-                              m,
-                              { status: 'revoked' },
-                              `已将 ${m.display_name} 移出看板并吊销令牌`,
-                            )
-                          }
-                        >
-                          <Trash2 size={12} />
-                          <span>移出看板</span>
-                        </button>
+                    {isManager && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 6, borderTop: '1px solid var(--border-subtle)' }}>
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ height: 26, fontSize: 11.5 }}
+                            disabled={busyCmd === `mem-${m.id}`}
+                            onClick={() => {
+                              if (editingShareMemberId === m.id) {
+                                setEditingShareMemberId(null);
+                              } else {
+                                setEditingShareMemberId(m.id);
+                                setEditGemShare(String(m.gemini_share_pct));
+                                setEditClaShare(String(m.claude_share_pct));
+                              }
+                            }}
+                          >
+                            <SlidersHorizontal size={12} />
+                            <span>调份额</span>
+                          </button>
+                          {m.role !== 'manager' && (
+                            <>
+                              <button
+                                type="button"
+                                className="btn"
+                                style={{ height: 26, fontSize: 11.5 }}
+                                disabled={busyCmd === `mem-${m.id}`}
+                                onClick={() =>
+                                  handleMemberAction(
+                                    m,
+                                    { status: m.status === 'locked' ? 'active' : 'locked' },
+                                    m.status === 'locked' ? `已解冻成员 ${m.display_name}` : `已手动冻结成员 ${m.display_name}`,
+                                  )
+                                }
+                              >
+                                {m.status === 'locked' ? <Unlock size={12} /> : <Lock size={12} />}
+                                <span>{m.status === 'locked' ? '解冻' : '冻结'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="btn"
+                                style={{ height: 26, fontSize: 11.5 }}
+                                disabled={busyCmd === `mem-${m.id}`}
+                                onClick={() =>
+                                  handleMemberAction(
+                                    m,
+                                    { reset_email_lock: true },
+                                    `已重置 ${m.display_name} 的邮箱绑定锁`,
+                                  )
+                                }
+                              >
+                                <span>重置锁号</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="btn"
+                                style={{ height: 26, fontSize: 11.5, color: 'var(--status-danger)' }}
+                                disabled={busyCmd === `mem-${m.id}`}
+                                onClick={() =>
+                                  handleMemberAction(
+                                    m,
+                                    { status: 'revoked' },
+                                    `已将 ${m.display_name} 移出看板并吊销令牌`,
+                                  )
+                                }
+                              >
+                                <Trash2 size={12} />
+                                <span>移出看板</span>
+                              </button>
+                            </>
+                          )}
+                        </div>
+                        {editingShareMemberId === m.id && (
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 11.5 }}>
+                            <span style={{ color: 'var(--text-muted)' }}>Gemini 份额 %</span>
+                            <input
+                              type="number"
+                              min={0}
+                              max={100}
+                              className="input"
+                              style={{ width: 64, height: 26, fontSize: 11.5, padding: '0 6px' }}
+                              value={editGemShare}
+                              onChange={(e) => setEditGemShare(e.target.value)}
+                            />
+                            <span style={{ color: 'var(--text-muted)' }}>Claude 份额 %</span>
+                            <input
+                              type="number"
+                              min={0}
+                              max={100}
+                              className="input"
+                              style={{ width: 64, height: 26, fontSize: 11.5, padding: '0 6px' }}
+                              value={editClaShare}
+                              onChange={(e) => setEditClaShare(e.target.value)}
+                            />
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              style={{ height: 26, fontSize: 11.5 }}
+                              disabled={busyCmd === `mem-${m.id}`}
+                              onClick={async () => {
+                                const gem = Math.min(100, Math.max(0, Number(editGemShare) || 0));
+                                const cla = Math.min(100, Math.max(0, Number(editClaShare) || 0));
+                                await handleMemberAction(
+                                  m,
+                                  { gemini_share_pct: gem, claude_share_pct: cla },
+                                  `已更新 ${m.display_name} 的份额配比`,
+                                );
+                                setEditingShareMemberId(null);
+                              }}
+                            >
+                              <span>保存份额</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              style={{ height: 26, fontSize: 11.5 }}
+                              onClick={() => setEditingShareMemberId(null)}
+                            >
+                              <span>取消</span>
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

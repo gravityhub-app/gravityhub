@@ -135,6 +135,9 @@ async fn get_dashboard_snapshot(
         weekly_warmup_runtime,
         app_version: updater::current_app_version().to_string(),
         update_status,
+        agy_cli: tokio::task::spawn_blocking(instances::collect_agy_cli_status)
+            .await
+            .unwrap_or_default(),
     })
 }
 
@@ -645,6 +648,22 @@ async fn probe_all_tos(state: State<'_, Arc<SharedState>>) -> Result<String, Str
     Ok(format!(
         "只读状态体检完成：已校验 {checked} 个，异常 {banned} 个（如需单号深度探测请点该账号「复核」）"
     ))
+}
+
+#[tauri::command]
+async fn switch_agy_cli_account(
+    state: State<'_, Arc<SharedState>>,
+    email: String,
+    restart_conversation_id: Option<String>,
+) -> Result<String, String> {
+    instances::switch_agy_cli_account(&state, &email, restart_conversation_id.as_deref()).await
+}
+
+#[tauri::command]
+async fn set_agy_shared_server_env(enabled: bool) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || instances::set_agy_shared_server_env(enabled))
+        .await
+        .map_err(|e| format!("后台任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -2020,7 +2039,7 @@ pub fn run() {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 loop {
                     update_tray_tooltip(&app_for_tooltip, &shared_for_tooltip_loop).await;
-                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
                 }
             });
             Ok(())
@@ -2083,6 +2102,8 @@ pub fn run() {
             get_batch_action_links,
             probe_all_tos,
             switch_slot_account,
+            switch_agy_cli_account,
+            set_agy_shared_server_env,
             get_switch_events,
             launch_slot_window,
             focus_instance,

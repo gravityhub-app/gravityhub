@@ -1272,15 +1272,9 @@ pub fn record_session_accounts(pairs: &[(String, String)]) -> Result<(), String>
             );
         }
 
-        // Backfill recent events (within last 2 hours) for this live session that had unknown attribution
-        let recent_cutoff = now - 7200;
-        let _ = tx.execute(
-            "UPDATE usage_events SET account = ?1
-             WHERE session_id = ?2
-               AND ts >= ?3
-               AND account IN ('local-antigravity', '未记录账号（历史会话）')",
-            params![acc, sid, recent_cutoff],
-        );
+        // Backfill recent events (within last 24 hours) for this live session that had unknown attribution
+        let recent_cutoff = now - 86400;
+        backfill_session_events_in_tx(&tx, acc, sid, recent_cutoff);
     }
     tx.commit().map_err(|e| format!("提交会话归属失败: {e}"))?;
     bump_usage_cache_version();
@@ -3895,6 +3889,33 @@ pub fn query_reset_cycle_report(
     query_reset_cycle_report_in_conn(&conn, accounts, mode, selected_cycle_id, now)
 }
 
+pub(crate) fn backfill_session_events_in_tx(
+    tx: &Connection,
+    acc: &str,
+    sid: &str,
+    recent_cutoff: i64,
+) {
+    let _ = tx.execute(
+        "UPDATE usage_events SET account = ?1
+         WHERE session_id = ?2
+           AND ts >= ?3
+           AND account IN ('local-antigravity', '未记录账号（历史会话）')",
+        params![acc, sid, recent_cutoff],
+    );
+}
+
+pub fn quick_usage_watermark() -> (i64, i64) {
+    let Ok(conn) = open_usage_db() else {
+        return (0, 0);
+    };
+    conn.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(ts), 0) FROM usage_events",
+        [],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+    )
+    .unwrap_or((0, 0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4785,5 +4806,47 @@ mod tests {
                 .collect()
         };
         assert_eq!(keys, vec!["other-step:43".to_string(), "zzz-fork:42".to_string()]);
+    }
+
+    #[test]
+    fn test_24h_cli_backfill_preserves_attributed_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_usage_schema(&conn).unwrap();
+        let now = 2_000_000i64;
+        // Unknown row within 24h -> should be backfilled
+        conn.execute(
+            "INSERT INTO usage_events (event_key, ts, day, account, model, session_id, tok_in, tok_cache_read, tok_out, tok_thinking, cost_usd, source)
+             VALUES ('cli-1:1', ?1, '2026-12-18', '未记录账号（历史会话）', 'Gemini 4 Neon', 'cli-sess-1', 100, 0, 50, 0, 0.01, 'antigravity')",
+            params![now - 10_800],
+        ).unwrap();
+        // Legacy 'local-antigravity' within 24h -> should be backfilled
+        conn.execute(
+            "INSERT INTO usage_events (event_key, ts, day, account, model, session_id, tok_in, tok_cache_read, tok_out, tok_thinking, cost_usd, source)
+             VALUES ('cli-1:2', ?1, '2026-12-18', 'local-antigravity', 'Gemini 4 Neon', 'cli-sess-1', 100, 0, 50, 0, 0.01, 'antigravity')",
+            params![now - 43_200],
+        ).unwrap();
+        // Already attributed row -> MUST stay preserved
+        conn.execute(
+            "INSERT INTO usage_events (event_key, ts, day, account, model, session_id, tok_in, tok_cache_read, tok_out, tok_thinking, cost_usd, source)
+             VALUES ('cli-1:3', ?1, '2026-12-18', 'kept@example.com', 'Gemini 4 Neon', 'cli-sess-1', 100, 0, 50, 0, 0.01, 'antigravity')",
+            params![now - 3_600],
+        ).unwrap();
+        // Unknown row older than 24h -> MUST NOT be backfilled
+        conn.execute(
+            "INSERT INTO usage_events (event_key, ts, day, account, model, session_id, tok_in, tok_cache_read, tok_out, tok_thinking, cost_usd, source)
+             VALUES ('cli-1:0', ?1, '2026-12-16', '未记录账号（历史会话）', 'Gemini 4 Neon', 'cli-sess-1', 100, 0, 50, 0, 0.01, 'antigravity')",
+            params![now - 90_000],
+        ).unwrap();
+
+        backfill_session_events_in_tx(&conn, "cli@example.com", "cli-sess-1", now - 86400);
+
+        let fetch = |k: &str| -> String {
+            conn.query_row("SELECT account FROM usage_events WHERE event_key = ?1", params![k], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(fetch("cli-1:1"), "cli@example.com");
+        assert_eq!(fetch("cli-1:2"), "cli@example.com");
+        assert_eq!(fetch("cli-1:3"), "kept@example.com");
+        assert_eq!(fetch("cli-1:0"), "未记录账号（历史会话）");
     }
 }

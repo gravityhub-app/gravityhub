@@ -437,8 +437,25 @@ function buildPreviewSnapshot(): DashboardSnapshot {
       next_trigger_at: now + 780,
       next_target_email: 'sam.wu@example.dev',
     },
-    app_version: '0.3.5',
+    app_version: '0.3.6',
     update_status: buildPreviewUpdateStatus(),
+    agy_cli: {
+      installed: true,
+      exe_path: 'C:\\Users\\demo\\.antigravity\\agy.exe',
+      email: 'alice.chen@example.dev',
+      shared_server_enabled: false,
+      shared_server_running: false,
+      shared_server_pid: null,
+      running_count: 1,
+      processes: [
+        {
+          pid: 14820,
+          conversation_id: '0424a533-47a0-4ab4-9020-1427c3be155a',
+          command_hint: 'agy --conversation=0424a533-47a0-4ab4-9020-1427c3be155a',
+        },
+      ],
+      recent_conversation_id: '0424a533-47a0-4ab4-9020-1427c3be155a',
+    },
   };
 }
 
@@ -483,7 +500,7 @@ function buildPreviewUpdateStatus(): UpdateStatus {
   const now = Math.floor(Date.now() / 1000);
   if (mode === 'available') {
     return {
-      current_version: '0.3.5',
+      current_version: '0.3.6',
       platform_key: 'windows-x86_64',
       state: 'available',
       has_update: true,
@@ -508,13 +525,13 @@ function buildPreviewUpdateStatus(): UpdateStatus {
     };
   }
   return {
-    current_version: '0.3.5',
+    current_version: '0.3.6',
     platform_key: 'windows-x86_64',
     state: 'up_to_date',
     has_update: false,
-    latest_version: '0.3.5',
-    published_at: '2026-12-17',
-    release_title: 'GravityHub v0.3.5',
+    latest_version: '0.3.6',
+    published_at: '2026-12-18',
+    release_title: 'GravityHub v0.3.6',
     release_notes: PREVIEW_CHANGELOG[0].notes,
     current_notes: PREVIEW_CHANGELOG,
     download_url: null,
@@ -524,7 +541,7 @@ function buildPreviewUpdateStatus(): UpdateStatus {
     total_bytes: 0,
     progress_pct: 0,
     last_checked_at: now - 60,
-    message: '当前已是最新版本 v0.3.5',
+    message: '当前已是最新版本 v0.3.6',
     error: null,
   };
 }
@@ -1361,6 +1378,25 @@ export const api = {
       return `预览模式：已将 ${slotId} 切换至 ${email}${slotId === 'primary' && restartPrimary ? '（自动重启主窗生效）' : ''}`;
     }
     return invoke<string>('switch_slot_account', { slotId, email, restartPrimary });
+  },
+  async switchAgyCliAccount(email: string, restartConversationId?: string): Promise<string> {
+    if (!isTauriRuntime()) {
+      return restartConversationId
+        ? `预览模式：已切换 CLI 凭据至 ${email} 并重连会话 ${restartConversationId.slice(0, 8)}`
+        : `预览模式：已切换 CLI 凭据至 ${email}`;
+    }
+    return invoke<string>('switch_agy_cli_account', {
+      email,
+      restartConversationId: restartConversationId ?? null,
+    });
+  },
+  async setAgySharedServerEnv(enabled: boolean): Promise<string> {
+    if (!isTauriRuntime()) {
+      return enabled
+        ? '预览模式：已启用 AGY_ENABLE_SHARED_SERVER=1（新开终端生效）'
+        : '预览模式：已关闭 AGY_ENABLE_SHARED_SERVER';
+    }
+    return invoke<string>('set_agy_shared_server_env', { enabled });
   },
   async launchSlot(email: string): Promise<string> {
     if (!isTauriRuntime()) return `预览模式：已启动新副窗 (${email})`;

@@ -111,7 +111,10 @@ export function App() {
 
   useEffect(() => {
     refreshDashboard(false);
-    const timer = window.setInterval(() => refreshDashboard(false), 12000);
+    const timer = window.setInterval(() => {
+      if (document.hidden || document.visibilityState === 'hidden') return;
+      refreshDashboard(false);
+    }, 12000);
 
     const onWindowActive = () => {
       if (document.visibilityState === 'hidden') return;

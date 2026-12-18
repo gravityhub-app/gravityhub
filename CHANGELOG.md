@@ -2,6 +2,14 @@
 
 All notable changes to GravityHub will be documented in this file.
 
+## [0.3.6] - 2026-12-18
+
+### Added & Improved
+- **Zero-Subprocess Native Win32 Process Discovery**: Replaced 4s `powershell.exe` / `tasklist.exe` child process polling on Windows with native Win32 `ToolHelp32` + `NtQueryInformationProcess` PEB command-line inspection, cutting background daemon CPU overhead near zero.
+- **Hard Background Network Rate Budgets & Idle Relaxation**: Enforced disk-persisted `family_sync_budget.json` (max 2/1h, 12/12h, 24/24h; 20m active / 60m idle), relaxed idle Cloudflare KV relay polling to 30m when unchanged, slowed hidden-window instance polling & tray tooltips, and paused hidden frontend polling timers.
+- **Antigravity CLI Orchestration & 24h Attribution**: Added native `Antigravity CLI` slot management (`switch_agy_cli_account`, `AGY_ENABLE_SHARED_SERVER` toggle, per-session `--conversation=` reconnect) and automatic CLI usage attribution across live processes and 24h session databases.
+- **Inline Family Member Quota Editing**: Added quick "Adjust Quota" (`Gemini % / Claude %`) inline editing directly on Family Board member cards.
+
 ## [0.3.5] - 2026-12-17
 
 ### Added & Improved

@@ -131,6 +131,19 @@ pub fn restore_primary_cli_token_file(original: Option<&str>) {
     }
 }
 
+/// Write ONLY `~/.gemini/antigravity-cli/antigravity-oauth-token` (cleaning any unified shadow marker
+/// under `antigravity-cli`) without touching desktop windows or the OS keyring.
+pub fn write_primary_cli_token_only(payload: &str) -> Result<(), String> {
+    let cli_unified = paths::real_home_dir()
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("antigravity-oauth-token-unified");
+    if cli_unified.exists() {
+        let _ = std::fs::remove_file(&cli_unified);
+    }
+    write_token_file_in_place(&primary_cli_token_file(), payload)
+}
+
 /// Remove Antigravity 2.40+ unified token & session marker files under `home_dir/.gemini`
 /// so legacy desktop OAuth credentials (`<legacy-desktop-client-id>`) take effect cleanly without being
 /// shadowed by a stale unified session from an earlier manual sign-in.

@@ -982,6 +982,26 @@ pub struct UsageRequestItem {
     pub source: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AgyCliProcessInfo {
+    pub pid: u32,
+    pub conversation_id: Option<String>,
+    pub command_hint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AgyCliStatus {
+    pub installed: bool,
+    pub exe_path: Option<String>,
+    pub email: Option<String>,
+    pub shared_server_enabled: bool,
+    pub shared_server_running: bool,
+    pub shared_server_pid: Option<u32>,
+    pub running_count: usize,
+    pub processes: Vec<AgyCliProcessInfo>,
+    pub recent_conversation_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DashboardSnapshot {
     pub accounts: Vec<AccountView>,
@@ -997,6 +1017,8 @@ pub struct DashboardSnapshot {
     pub app_version: String,
     #[serde(default)]
     pub update_status: UpdateStatus,
+    #[serde(default)]
+    pub agy_cli: AgyCliStatus,
 }
 
 

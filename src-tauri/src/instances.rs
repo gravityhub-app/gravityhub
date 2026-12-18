@@ -1,6 +1,8 @@
 use crate::credential;
 use crate::google_api;
-use crate::models::{AccountRecord, ActiveSessionInfo, InstanceInfo};
+use crate::models::{
+    AccountRecord, ActiveSessionInfo, AgyCliProcessInfo, AgyCliStatus, InstanceInfo,
+};
 use crate::paths;
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -111,158 +113,328 @@ fn merge_hub_daemon_files(res: &mut Vec<LanguageServerProc>, live_pids: &HashSet
     }
 }
 
-/// Parse raw JSON array/object returned by PowerShell process discovery into `LanguageServerProc` list.
 #[cfg(target_os = "windows")]
-fn parse_windows_ls_items(items: Vec<Value>) -> Vec<LanguageServerProc> {
-    let re_csrf = regex::Regex::new(r"--csrf_token[=\s]+([^\s]+)").unwrap();
-    let re_slot = regex::Regex::new(r"(?i)\.antigravity_instances[\\/](slot-\d+)").unwrap();
+mod win_proc {
+    use core::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    };
 
-    let mut res = Vec::new();
-    let mut live_pids: HashSet<u32> = HashSet::new();
-    for item in items {
-        let pid = item.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        if pid > 0 {
-            live_pids.insert(pid);
-        }
-        let cmd = item.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
-        let csrf = re_csrf
-            .captures(cmd)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str().trim_matches('"').to_string())
-            .unwrap_or_default();
-        if csrf.is_empty() {
-            continue;
-        }
-        let slot_id = re_slot
-            .captures(cmd)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str().to_lowercase())
-            .unwrap_or_else(|| "primary".to_string());
-        let port = item
-            .get("ports")
-            .and_then(|v| {
-                if let Some(arr) = v.as_array() {
-                    arr.first().and_then(|x| x.as_u64())
-                } else {
-                    v.as_u64()
-                }
-            })
-            .map(|p| p as u16);
-        res.push(LanguageServerProc {
-            pid,
-            csrf_token: csrf,
-            slot_id,
-            port,
-        });
+    #[repr(C)]
+    struct ProcessBasicInfo {
+        exit_status: i32,
+        _pad0: u32,
+        peb_base_address: usize,
+        affinity_mask: usize,
+        base_priority: i32,
+        _pad1: u32,
+        unique_process_id: usize,
+        inherited_from_unique_process_id: usize,
     }
-    merge_hub_daemon_files(&mut res, &live_pids);
-    res
+
+    #[repr(C)]
+    struct UnicodeString64 {
+        length: u16,
+        maximum_length: u16,
+        _pad: u32,
+        buffer: usize,
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryInformationProcess(
+            process_handle: HANDLE,
+            process_information_class: u32,
+            process_information: *mut c_void,
+            process_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct WinProcEntry {
+        pub pid: u32,
+        pub exe_lower: String,
+        pub cmd: Option<String>,
+    }
+
+    fn read_usize(handle: HANDLE, addr: usize) -> Option<usize> {
+        if addr == 0 {
+            return None;
+        }
+        let mut val: usize = 0;
+        let mut read: usize = 0;
+        let ok = unsafe {
+            ReadProcessMemory(
+                handle,
+                addr as *const c_void,
+                (&mut val as *mut usize).cast::<c_void>(),
+                size_of::<usize>(),
+                &mut read,
+            )
+        };
+        if ok != 0 && read == size_of::<usize>() {
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    fn read_process_cmdline(handle: HANDLE) -> Option<String> {
+        let mut pbi: ProcessBasicInfo = unsafe { zeroed() };
+        let mut ret_len: u32 = 0;
+        let status = unsafe {
+            NtQueryInformationProcess(
+                handle,
+                0,
+                (&mut pbi as *mut ProcessBasicInfo).cast::<c_void>(),
+                size_of::<ProcessBasicInfo>() as u32,
+                &mut ret_len,
+            )
+        };
+        if status < 0 || pbi.peb_base_address == 0 {
+            return None;
+        }
+        // RTL_USER_PROCESS_PARAMETERS* at PEB+0x20 on 64-bit Windows
+        let params_addr = read_usize(handle, pbi.peb_base_address.saturating_add(0x20))?;
+        // UNICODE_STRING CommandLine at RTL_USER_PROCESS_PARAMETERS+0x70 on 64-bit Windows
+        let mut us: UnicodeString64 = unsafe { zeroed() };
+        let mut read: usize = 0;
+        let ok_us = unsafe {
+            ReadProcessMemory(
+                handle,
+                params_addr.saturating_add(0x70) as *const c_void,
+                (&mut us as *mut UnicodeString64).cast::<c_void>(),
+                size_of::<UnicodeString64>(),
+                &mut read,
+            )
+        };
+        if ok_us == 0
+            || read != size_of::<UnicodeString64>()
+            || us.length == 0
+            || us.length > 32768
+            || us.buffer == 0
+        {
+            return None;
+        }
+        let byte_len = us.length as usize;
+        let mut wbuf = vec![0u16; (byte_len + 1) / 2];
+        let mut read_cmd: usize = 0;
+        let ok_cmd = unsafe {
+            ReadProcessMemory(
+                handle,
+                us.buffer as *const c_void,
+                wbuf.as_mut_ptr().cast::<c_void>(),
+                byte_len,
+                &mut read_cmd,
+            )
+        };
+        if ok_cmd == 0 || read_cmd == 0 {
+            return None;
+        }
+        let wchar_len = (read_cmd / 2).min(wbuf.len());
+        Some(
+            String::from_utf16_lossy(&wbuf[..wchar_len])
+                .trim_end_matches('\0')
+                .to_string(),
+        )
+    }
+
+    pub fn enumerate_matching_processes() -> Vec<WinProcEntry> {
+        let mut out = Vec::new();
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return out;
+        }
+        let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
+        while ok != 0 {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let exe_lower = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
+            if exe_lower == "antigravity.exe"
+                || exe_lower == "agy.exe"
+                || exe_lower.starts_with("language_server")
+            {
+                let pid = entry.th32ProcessID;
+                let handle = unsafe {
+                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid)
+                };
+                let cmd = if !handle.is_null() {
+                    let c = read_process_cmdline(handle);
+                    unsafe {
+                        CloseHandle(handle);
+                    }
+                    c
+                } else {
+                    None
+                };
+                out.push(WinProcEntry {
+                    pid,
+                    exe_lower,
+                    cmd,
+                });
+            }
+            ok = unsafe { Process32NextW(snap, &mut entry) };
+        }
+        unsafe {
+            CloseHandle(snap);
+        }
+        out
+    }
+
+    pub fn is_pid_alive_native(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(h, &mut code);
+            CloseHandle(h);
+            ok != 0 && code == 259
+        }
+    }
 }
 
-/// Discover all running Antigravity UI windows AND language_server processes in a SINGLE OS query.
-/// On Windows, skips the expensive ~1.2s global `Get-NetTCPConnection` scan unless a legacy
-/// `--csrf_token` language_server without `hub_*.json` is present (~480ms vs ~2200ms).
+/// On-demand TCP listening port lookup for legacy `--csrf_token` language_server processes only.
 #[cfg(target_os = "windows")]
-pub fn discover_windows_and_language_servers() -> (HashMap<String, (u32, Option<u16>)>, Vec<LanguageServerProc>) {
-    let ps = r#"
-$all = @(Get-CimInstance Win32_Process -Filter "Name='Antigravity.exe' OR Name LIKE 'language_server%'")
-$wins = @($all | Where-Object { $_.Name -ieq 'Antigravity.exe' -and $_.CommandLine -notmatch '--type=' -and $_.CommandLine -notmatch '--import=' -and $_.CommandLine -notmatch 'sidecars' } | ForEach-Object { [PSCustomObject]@{ pid = $_.ProcessId; cmd = $_.CommandLine } })
-$lsProcs = @($all | Where-Object { $_.Name -like 'language_server*' -and $_.CommandLine -match 'antigravity' })
-$legacyPids = @($lsProcs | Where-Object { $_.CommandLine -match '--csrf_token' } | ForEach-Object { $_.ProcessId })
-$conns = if ($legacyPids.Count -gt 0) { @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $legacyPids -contains $_.OwningProcess -and ($_.LocalAddress -eq '127.0.0.1' -or $_.LocalAddress -eq '::1') }) } else { @() }
-$ls = @()
-foreach ($p in $lsProcs) {
-  $ports = if ($conns.Count -gt 0) { @($conns | Where-Object { $_.OwningProcess -eq $p.ProcessId } | Select-Object -ExpandProperty LocalPort) } else { @() }
-  $ls += [PSCustomObject]@{ pid = $p.ProcessId; cmd = $p.CommandLine; ports = $ports }
-}
-[PSCustomObject]@{ wins = $wins; ls = $ls } | ConvertTo-Json -Depth 4 -Compress
-"#;
-    let mut win_map = HashMap::new();
+fn lookup_legacy_listening_ports_windows(pids: &[u32]) -> HashMap<u32, u16> {
+    let mut map = HashMap::new();
+    if pids.is_empty() {
+        return map;
+    }
+    let pid_list = pids
+        .iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let ps = format!(
+        "@(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object {{ @({pid_list}) -contains $_.OwningProcess -and ($_.LocalAddress -eq '127.0.0.1' -or $_.LocalAddress -eq '::1') }} | ForEach-Object {{ [PSCustomObject]@{{ pid = $_.OwningProcess; port = $_.LocalPort }} }}) | ConvertTo-Json -Compress"
+    );
     let Ok(out) = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
     else {
-        return (win_map, Vec::new());
+        return map;
     };
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if text.is_empty() {
-        return (win_map, Vec::new());
+        return map;
     }
-    let Ok(val) = serde_json::from_str::<Value>(&text) else {
-        return (win_map, Vec::new());
-    };
+    if let Ok(val) = serde_json::from_str::<Value>(&text) {
+        let items = match val {
+            Value::Array(a) => a,
+            o @ Value::Object(_) => vec![o],
+            _ => Vec::new(),
+        };
+        for item in items {
+            let pid = item.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let port = item.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+            if pid > 0 && port > 0 {
+                map.entry(pid).or_insert(port);
+            }
+        }
+    }
+    map
+}
 
+/// Discover all running Antigravity UI windows AND language_server processes using native Win32 APIs
+/// (zero PowerShell subprocess spawning in modern Antigravity 2.x).
+#[cfg(target_os = "windows")]
+pub fn discover_windows_and_language_servers() -> (HashMap<String, (u32, Option<u16>)>, Vec<LanguageServerProc>) {
+    let entries = win_proc::enumerate_matching_processes();
     let re_slot = regex::Regex::new(r"(?i)\.antigravity_instances[\\/](slot-\d+)").unwrap();
     let re_cdp = regex::Regex::new(r"--remote-debugging-port=(\d+)").unwrap();
+    let re_csrf = regex::Regex::new(r"--csrf_token[=\s]+([^\s]+)").unwrap();
 
-    let win_items: Vec<Value> = match val.get("wins") {
-        Some(Value::Array(a)) => a.clone(),
-        Some(o @ Value::Object(_)) => vec![o.clone()],
-        _ => Vec::new(),
-    };
-    for item in win_items {
-        let pid = item.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        if pid == 0 {
-            continue;
+    let mut win_map = HashMap::new();
+    let mut ls_res = Vec::new();
+    let mut live_ls_pids: HashSet<u32> = HashSet::new();
+    let mut legacy_ls: Vec<(u32, String, String)> = Vec::new();
+
+    for e in entries {
+        let cmd = e.cmd.as_deref().unwrap_or("");
+        if e.exe_lower == "antigravity.exe" {
+            if cmd.contains("--type=") || cmd.contains("--import=") || cmd.contains("sidecars") {
+                continue;
+            }
+            let slot_id = re_slot
+                .captures(cmd)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().to_lowercase())
+                .unwrap_or_else(|| "primary".to_string());
+            let cdp = re_cdp
+                .captures(cmd)
+                .and_then(|c| c.get(1))
+                .and_then(|m| m.as_str().parse::<u16>().ok());
+            win_map.entry(slot_id).or_insert((e.pid, cdp));
+        } else if e.exe_lower.starts_with("language_server") {
+            let cmd_low = cmd.to_ascii_lowercase();
+            if !cmd_low.contains("antigravity") {
+                continue;
+            }
+            live_ls_pids.insert(e.pid);
+            if let Some(csrf) = re_csrf
+                .captures(cmd)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().trim_matches('"').to_string())
+                .filter(|s| !s.is_empty())
+            {
+                let slot_id = re_slot
+                    .captures(cmd)
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str().to_lowercase())
+                    .unwrap_or_else(|| "primary".to_string());
+                legacy_ls.push((e.pid, csrf, slot_id));
+            }
         }
-        let cmd = item.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
-        let slot_id = re_slot
-            .captures(cmd)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str().to_lowercase())
-            .unwrap_or_else(|| "primary".to_string());
-        let cdp = re_cdp
-            .captures(cmd)
-            .and_then(|c| c.get(1))
-            .and_then(|m| m.as_str().parse::<u16>().ok());
-        win_map.entry(slot_id).or_insert((pid, cdp));
     }
 
-    let ls_items: Vec<Value> = match val.get("ls") {
-        Some(Value::Array(a)) => a.clone(),
-        Some(o @ Value::Object(_)) => vec![o.clone()],
-        _ => Vec::new(),
-    };
-    let ls_res = parse_windows_ls_items(ls_items);
+    merge_hub_daemon_files(&mut ls_res, &live_ls_pids);
+
+    let known_pids: HashSet<u32> = ls_res.iter().map(|l| l.pid).collect();
+    let missing_legacy_pids: Vec<u32> = legacy_ls
+        .iter()
+        .filter(|(pid, _, _)| !known_pids.contains(pid))
+        .map(|(pid, _, _)| *pid)
+        .collect();
+    if !missing_legacy_pids.is_empty() {
+        let port_map = lookup_legacy_listening_ports_windows(&missing_legacy_pids);
+        for (pid, csrf, slot_id) in legacy_ls {
+            if !known_pids.contains(&pid) {
+                ls_res.push(LanguageServerProc {
+                    pid,
+                    csrf_token: csrf,
+                    slot_id,
+                    port: port_map.get(&pid).copied(),
+                });
+            }
+        }
+    }
+
     (win_map, ls_res)
 }
 
 /// Discover all running Antigravity language_server processes and map each to its slot_id.
 #[cfg(target_os = "windows")]
 pub fn discover_language_servers() -> Vec<LanguageServerProc> {
-    let ps = r#"
-$procs = @(Get-CimInstance Win32_Process -Filter "Name LIKE 'language_server%'" | Where-Object { $_.CommandLine -match 'antigravity' })
-$legacyPids = @($procs | Where-Object { $_.CommandLine -match '--csrf_token' } | ForEach-Object { $_.ProcessId })
-$conns = if ($legacyPids.Count -gt 0) { @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $legacyPids -contains $_.OwningProcess -and ($_.LocalAddress -eq '127.0.0.1' -or $_.LocalAddress -eq '::1') }) } else { @() }
-$out = @()
-foreach ($p in $procs) {
-  $ports = if ($conns.Count -gt 0) { @($conns | Where-Object { $_.OwningProcess -eq $p.ProcessId } | Select-Object -ExpandProperty LocalPort) } else { @() }
-  $out += [PSCustomObject]@{ pid = $p.ProcessId; cmd = $p.CommandLine; ports = $ports }
-}
-$out | ConvertTo-Json -Compress
-"#;
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    let Ok(out) = output else {
-        return Vec::new();
-    };
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if text.is_empty() {
-        return Vec::new();
-    }
-    let val: Value = match serde_json::from_str(&text) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-    let items: Vec<Value> = match val {
-        Value::Array(arr) => arr,
-        obj @ Value::Object(_) => vec![obj],
-        _ => Vec::new(),
-    };
-    parse_windows_ls_items(items)
+    discover_windows_and_language_servers().1
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -356,50 +528,7 @@ pub fn discover_language_servers() -> Vec<LanguageServerProc> {
 /// Discover running Antigravity UI windows (main PID + slot_id + CDP port).
 #[cfg(target_os = "windows")]
 pub fn discover_antigravity_windows() -> HashMap<String, (u32, Option<u16>)> {
-    let ps = r#"
-Get-CimInstance Win32_Process -Filter "Name='Antigravity.exe'" |
-Where-Object { $_.CommandLine -notmatch '--type=' -and $_.CommandLine -notmatch '--import=' -and $_.CommandLine -notmatch 'sidecars' } |
-ForEach-Object { [PSCustomObject]@{ pid = $_.ProcessId; cmd = $_.CommandLine } } |
-ConvertTo-Json -Compress
-"#;
-    let mut map = HashMap::new();
-    let Ok(out) = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    else {
-        return map;
-    };
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if text.is_empty() {
-        return map;
-    }
-    let Ok(val) = serde_json::from_str::<Value>(&text) else {
-        return map;
-    };
-    let items = match val {
-        Value::Array(a) => a,
-        o @ Value::Object(_) => vec![o],
-        _ => Vec::new(),
-    };
-    let re_slot = regex::Regex::new(r"(?i)\.antigravity_instances[\\/](slot-\d+)").unwrap();
-    let re_cdp = regex::Regex::new(r"--remote-debugging-port=(\d+)").unwrap();
-
-    for item in items {
-        let pid = item.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        let cmd = item.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
-        let slot_id = re_slot
-            .captures(cmd)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str().to_lowercase())
-            .unwrap_or_else(|| "primary".to_string());
-        let cdp = re_cdp
-            .captures(cmd)
-            .and_then(|c| c.get(1))
-            .and_then(|m| m.as_str().parse::<u16>().ok());
-        map.entry(slot_id).or_insert((pid, cdp));
-    }
-    map
+    discover_windows_and_language_servers().0
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -734,19 +863,7 @@ pub fn detect_agy_cli_exe() -> Option<PathBuf> {
 
 #[cfg(target_os = "windows")]
 fn is_process_pid_alive(pid: u32) -> bool {
-    let filter = format!("PID eq {pid}");
-    let Ok(out) = Command::new("tasklist")
-        .args(["/FI", &filter, "/NH", "/FO", "CSV"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    else {
-        return false;
-    };
-    if !out.status.success() {
-        return false;
-    }
-    let needle = format!(",\"{pid}\",");
-    String::from_utf8_lossy(&out.stdout).contains(&needle)
+    win_proc::is_pid_alive_native(pid)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -760,40 +877,344 @@ fn is_process_pid_alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-/// Detect running standalone `agy` CLI processes that share the OS keyring (`gemini:antigravity`).
+pub fn extract_conversation_id_from_cmd(cmd: &str) -> Option<String> {
+    let re = regex::Regex::new(r"(?i)--conversation(?:=|\s+)([a-z0-9-]+)").ok()?;
+    re.captures(cmd)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 #[cfg(target_os = "windows")]
-pub fn count_running_agy_cli_processes() -> usize {
-    let Ok(out) = Command::new("tasklist")
-        .args(["/FI", "IMAGENAME eq agy.exe", "/NH", "/FO", "CSV"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    else {
-        return 0;
-    };
-    if !out.status.success() {
-        return 0;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.lines()
-        .filter(|line| {
-            let trimmed = line.trim().to_ascii_lowercase();
-            trimmed.starts_with("\"agy.exe\",")
+pub fn discover_agy_cli_processes() -> Vec<AgyCliProcessInfo> {
+    win_proc::enumerate_matching_processes()
+        .into_iter()
+        .filter(|e| e.exe_lower == "agy.exe")
+        .map(|e| {
+            let cmd = e.cmd.unwrap_or_default();
+            let conversation_id = extract_conversation_id_from_cmd(&cmd);
+            let command_hint = if let Some(ref cid) = conversation_id {
+                format!("agy --conversation={cid}")
+            } else {
+                "agy".to_string()
+            };
+            AgyCliProcessInfo {
+                pid: e.pid,
+                conversation_id,
+                command_hint,
+            }
         })
-        .count()
+        .collect()
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn count_running_agy_cli_processes() -> usize {
-    let Ok(out) = Command::new("pgrep").args(["-x", "agy"]).output() else {
-        return 0;
+pub fn discover_agy_cli_processes() -> Vec<AgyCliProcessInfo> {
+    let Ok(out) = Command::new("ps").args(["-eo", "pid=,comm=,args="]).output() else {
+        return Vec::new();
     };
-    if !out.status.success() {
-        return 0;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut res = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let mut parts = trimmed.splitn(3, char::is_whitespace);
+        let pid = parts
+            .next()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let comm = parts.next().unwrap_or("").trim();
+        let args = parts.next().unwrap_or("").trim();
+        if pid == 0 {
+            continue;
+        }
+        let comm_base = comm.rsplit('/').next().unwrap_or(comm);
+        if comm_base == "agy" {
+            let conversation_id = extract_conversation_id_from_cmd(args);
+            let command_hint = if let Some(ref cid) = conversation_id {
+                format!("agy --conversation={cid}")
+            } else {
+                "agy".to_string()
+            };
+            res.push(AgyCliProcessInfo {
+                pid,
+                conversation_id,
+                command_hint,
+            });
+        }
     }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .count()
+    res
+}
+
+/// Detect running standalone `agy` CLI processes that share the OS keyring (`gemini:antigravity`).
+pub fn count_running_agy_cli_processes() -> usize {
+    discover_agy_cli_processes().len()
+}
+
+pub fn read_primary_cli_email() -> Option<String> {
+    let raw = credential::read_primary_cli_token_file()?;
+    extract_email_from_token_json(&raw)
+}
+
+pub fn is_agy_shared_server_env_enabled() -> bool {
+    if let Ok(v) = std::env::var("AGY_ENABLE_SHARED_SERVER") {
+        let t = v.trim();
+        if t == "1" || t.eq_ignore_ascii_case("true") {
+            return true;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(out) = Command::new("reg")
+            .args(["query", r"HKCU\Environment", "/v", "AGY_ENABLE_SHARED_SERVER"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if text.lines().any(|l| {
+                    l.contains("AGY_ENABLE_SHARED_SERVER") && (l.trim_end().ends_with(" 1") || l.trim_end().ends_with("\t1"))
+                }) {
+                    return true;
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let zshrc = paths::real_home_dir().join(".zshrc");
+        if let Ok(raw) = std::fs::read_to_string(zshrc) {
+            if raw.contains("AGY_ENABLE_SHARED_SERVER=1") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn find_recent_cli_conversation_id() -> Option<String> {
+    let dir = paths::real_home_dir()
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("conversations");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return None;
+    };
+    let mut latest: Option<(std::time::SystemTime, String)> = None;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        if p.extension().and_then(|e| e.to_str()) != Some("db") {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let wal = PathBuf::from(format!("{}-wal", p.to_string_lossy()));
+        let mt_db = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+        let mt_wal = std::fs::metadata(&wal).and_then(|m| m.modified()).ok();
+        let eff_mt = match (mt_db, mt_wal) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            _ => None,
+        };
+        if let Some(mt) = eff_mt {
+            if latest.as_ref().map(|(prev, _)| mt > *prev).unwrap_or(true) {
+                latest = Some((mt, stem.to_string()));
+            }
+        }
+    }
+    latest.map(|(_, id)| id)
+}
+
+pub fn collect_agy_cli_status() -> AgyCliStatus {
+    let exe = detect_agy_cli_exe();
+    let email = read_primary_cli_email();
+    let shared_info = std::fs::read_to_string(agy_shared_server_discovery_path())
+        .ok()
+        .and_then(|raw| parse_agy_shared_server_json(&raw))
+        .filter(|info| is_process_pid_alive(info.pid));
+    let procs = discover_agy_cli_processes();
+    let recent_conversation_id = procs
+        .iter()
+        .find_map(|p| p.conversation_id.clone())
+        .or_else(find_recent_cli_conversation_id);
+    AgyCliStatus {
+        installed: exe.is_some(),
+        exe_path: exe.map(|p| p.to_string_lossy().to_string()),
+        email,
+        shared_server_enabled: is_agy_shared_server_env_enabled() || shared_info.is_some(),
+        shared_server_running: shared_info.is_some(),
+        shared_server_pid: shared_info.as_ref().map(|s| s.pid),
+        running_count: procs.len(),
+        processes: procs,
+        recent_conversation_id,
+    }
+}
+
+pub fn set_agy_shared_server_env(enabled: bool) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        if enabled {
+            let status = Command::new("reg")
+                .args([
+                    "add",
+                    r"HKCU\Environment",
+                    "/v",
+                    "AGY_ENABLE_SHARED_SERVER",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    "1",
+                    "/f",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map_err(|e| format!("写入用户环境变量失败: {e}"))?;
+            if !status.success() {
+                return Err("写入 HKCU\\Environment\\AGY_ENABLE_SHARED_SERVER 失败".to_string());
+            }
+            std::env::set_var("AGY_ENABLE_SHARED_SERVER", "1");
+            return Ok("已开启 AGY_ENABLE_SHARED_SERVER=1（之后新开的 agy 终端均支持切号自动无感热切）".to_string());
+        } else {
+            let _ = Command::new("reg")
+                .args(["delete", r"HKCU\Environment", "/v", "AGY_ENABLE_SHARED_SERVER", "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            std::env::remove_var("AGY_ENABLE_SHARED_SERVER");
+            return Ok("已关闭 AGY_ENABLE_SHARED_SERVER（恢复为每终端独立进程模式）".to_string());
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let zshrc = paths::real_home_dir().join(".zshrc");
+        let existing = std::fs::read_to_string(&zshrc).unwrap_or_default();
+        let marker_start = "# >>> GRAVITYHUB_AGY_SHARED_SERVER >>>";
+        let marker_end = "# <<< GRAVITYHUB_AGY_SHARED_SERVER <<<";
+        let mut cleaned_lines = Vec::new();
+        let mut skip = false;
+        for line in existing.lines() {
+            if line.trim() == marker_start {
+                skip = true;
+                continue;
+            }
+            if line.trim() == marker_end {
+                skip = false;
+                continue;
+            }
+            if !skip {
+                cleaned_lines.push(line.to_string());
+            }
+        }
+        if enabled {
+            cleaned_lines.push(marker_start.to_string());
+            cleaned_lines.push("export AGY_ENABLE_SHARED_SERVER=1".to_string());
+            cleaned_lines.push(marker_end.to_string());
+            std::env::set_var("AGY_ENABLE_SHARED_SERVER", "1");
+        } else {
+            std::env::remove_var("AGY_ENABLE_SHARED_SERVER");
+        }
+        let next = if cleaned_lines.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", cleaned_lines.join("\n"))
+        };
+        std::fs::write(&zshrc, next).map_err(|e| format!("更新 ~/.zshrc 失败: {e}"))?;
+        return Ok(if enabled {
+            "已写入 ~/.zshrc：export AGY_ENABLE_SHARED_SERVER=1（新开终端生效）".to_string()
+        } else {
+            "已从 ~/.zshrc 移除 AGY_ENABLE_SHARED_SERVER".to_string()
+        });
+    }
+}
+
+pub async fn switch_agy_cli_account(
+    state: &std::sync::Arc<crate::daemon::SharedState>,
+    email: &str,
+    restart_conversation_id: Option<&str>,
+) -> Result<String, String> {
+    let target = email.trim().to_lowercase();
+    if target.is_empty() {
+        return Err("请选择有效的账号".to_string());
+    }
+    let mut acc = {
+        let v = state.vault.lock().await;
+        v.accounts
+            .iter()
+            .find(|a| a.email.trim().to_lowercase() == target)
+            .cloned()
+            .ok_or_else(|| format!("账号库中未找到 {target}"))?
+    };
+
+    let client = crate::google_api::build_http_client_for_proxy(acc.proxy_url.as_deref())?;
+    let prev_at = acc.access_token.clone();
+    let access_token = crate::google_api::ensure_access_token(&client, &mut acc).await?;
+    let token_changed = prev_at.as_deref() != Some(access_token.as_str());
+    if token_changed {
+        let mut v = state.vault.lock().await;
+        if let Some(slot) = v
+            .accounts
+            .iter_mut()
+            .find(|a| a.email.trim().to_lowercase() == target)
+        {
+            *slot = acc.clone();
+        }
+        let _ = crate::vault::save_vault(&v);
+    }
+
+    let payload = credential::build_compact_antigravity_oauth_payload(&acc, &access_token);
+    credential::write_primary_cli_token_only(&payload)?;
+
+    let outcome = sync_agy_cli_on_primary_switch();
+    if let Some(cid) = restart_conversation_id.map(str::trim).filter(|s| !s.is_empty()) {
+        // 仅重连指定 conversation_id 的独立 agy 终端（绝不误杀其他终端或桌面窗口）
+        let matching_pids: Vec<u32> = discover_agy_cli_processes()
+            .into_iter()
+            .filter(|p| p.conversation_id.as_deref() == Some(cid))
+            .map(|p| p.pid)
+            .collect();
+        for pid in matching_pids {
+            #[cfg(target_os = "windows")]
+            {
+                let _ = Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .status();
+            }
+        }
+        if let Some(agy_exe) = detect_agy_cli_exe() {
+            #[cfg(target_os = "windows")]
+            {
+                let agy_str = agy_exe.to_string_lossy().to_string();
+                let _ = Command::new("cmd")
+                    .args(["/C", "start", "", &agy_str, &format!("--conversation={cid}")])
+                    .spawn();
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let script = format!(
+                    "tell application \"Terminal\" to do script \"{} --conversation={}\"",
+                    agy_exe.to_string_lossy(),
+                    cid
+                );
+                let _ = Command::new("osascript").args(["-e", &script]).spawn();
+            }
+        }
+        return Ok(format!(
+            "CLI 凭据已切换至 {}，并已重连会话 {cid}（请在新终端继续交互）",
+            acc.email
+        ));
+    }
+
+    let base_msg = format!("CLI 凭据已切换至 {}", acc.email);
+    Ok(append_agy_cli_sync_hint(base_msg, &outcome))
 }
 
 /// After GravityHub writes new primary credentials (`gemini:antigravity` + `antigravity-oauth-token`),
@@ -2843,5 +3264,23 @@ mod tests {
         assert!(prep.shell_cmd_ps.contains("$env:NO_PROXY='*'"));
         assert!(prep.shell_cmd_sh.contains("NO_PROXY='*'"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_extract_conversation_id_and_native_pid_alive() {
+        assert_eq!(
+            extract_conversation_id_from_cmd(
+                r#""C:\Users\demo\agy.exe" --conversation=0424a533-47a0-4ab4-9020-1427c3be155a"#
+            )
+            .as_deref(),
+            Some("0424a533-47a0-4ab4-9020-1427c3be155a")
+        );
+        assert_eq!(
+            extract_conversation_id_from_cmd("agy --conversation abc-123").as_deref(),
+            Some("abc-123")
+        );
+        assert!(extract_conversation_id_from_cmd("agy").is_none());
+        assert!(is_process_pid_alive(std::process::id()));
+        assert!(!is_process_pid_alive(u32::MAX - 3));
     }
 }

@@ -32,6 +32,16 @@ pub fn current_platform_key() -> String {
 pub fn builtin_changelog() -> Vec<ReleaseChangelogEntry> {
     vec![
         ReleaseChangelogEntry {
+            version: "0.3.6".to_string(),
+            published_at: "2026-12-18".to_string(),
+            title: "Zero-Subprocess Win32 Discovery, Hard Sync Budgets & CLI Orchestration".to_string(),
+            notes: vec![
+                "Replaced periodic PowerShell/tasklist process scanning on Windows with native Win32 ToolHelp32 + PEB memory inspection, eliminating background CPU spikes".to_string(),
+                "Enforced persistent 1h/12h/24h Family sync rate budgets (20m active / 60m idle), relaxed idle cloud KV relay & tray/hidden-window timers".to_string(),
+                "Added Antigravity CLI account discovery, shared-server hot-swap & per-session reconnect orchestration, 24h CLI usage attribution, and inline Family quota share editing".to_string(),
+            ],
+        },
+        ReleaseChangelogEntry {
             version: "0.3.5".to_string(),
             published_at: "2026-12-17".to_string(),
             title: "中英文双语实时切换、官方图标统一与家庭组防刷加固".to_string(),

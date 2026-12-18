@@ -713,6 +713,78 @@ pub fn pick_best_candidate(
 /// - Always requires `email_verified_live == true` (never attribute based on stale disk fallback).
 /// - When >= 2 windows are running, ONLY attribute `status == "running"` sessions so cross-window
 ///   `LoadTrajectory` synced `idle` sessions never bounce back and forth between accounts every tick.
+pub fn collect_cli_attribution_pairs_for(
+    cli_email: Option<&str>,
+    cli_procs: &[crate::models::AgyCliProcessInfo],
+    cli_conv_dir: Option<&std::path::Path>,
+    now_ts: i64,
+) -> Vec<(String, String)> {
+    let Some(em) = cli_email
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| s.contains('@'))
+    else {
+        return Vec::new();
+    };
+    let mut sids: HashSet<String> = HashSet::new();
+    for p in cli_procs {
+        if let Some(sid) = p
+            .conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sids.insert(sid.to_string());
+        }
+    }
+    if let Some(dir) = cli_conv_dir {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for ent in entries.flatten() {
+                let path = ent.path();
+                let is_db = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.eq_ignore_ascii_case("db"))
+                    .unwrap_or(false);
+                if !is_db {
+                    continue;
+                }
+                let recent = ent
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| now_ts.saturating_sub(d.as_secs() as i64) <= 86400)
+                    .unwrap_or(false);
+                if !recent {
+                    continue;
+                }
+                if let Some(stem) = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    sids.insert(stem.to_string());
+                }
+            }
+        }
+    }
+    let mut pairs: Vec<(String, String)> = sids.into_iter().map(|sid| (sid, em.clone())).collect();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    pairs
+}
+
+pub fn collect_cli_attribution_pairs() -> Vec<(String, String)> {
+    let cli_email = instances::read_primary_cli_email();
+    let cli_procs = instances::discover_agy_cli_processes();
+    let cli_conv_dir = crate::paths::real_home_dir()
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("conversations");
+    let now_ts = Utc::now().timestamp();
+    collect_cli_attribution_pairs_for(cli_email.as_deref(), &cli_procs, Some(&cli_conv_dir), now_ts)
+}
+
 pub fn collect_attribution_pairs(insts: &[InstanceInfo]) -> Vec<(String, String)> {
     let running_windows = insts.iter().filter(|i| i.running && i.email.is_some()).count();
     let mut pairs: Vec<(String, String)> = Vec::new();
@@ -1947,14 +2019,15 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
         // Warm instance cache, live session attribution & incremental usage immediately on boot
         let boot_insts = refresh_instances_cache(&state).await;
         let boot_pairs = collect_attribution_pairs(&boot_insts);
-        if !boot_pairs.is_empty() {
-            let _ = tokio::task::spawn_blocking(move || {
-                usage_tracker::record_session_accounts(&boot_pairs)
-            })
-            .await;
-        }
         let boot_mmap = state.model_name_map.lock().await.clone();
         let _ = tokio::task::spawn_blocking(move || {
+            if !boot_pairs.is_empty() {
+                let _ = usage_tracker::record_session_accounts(&boot_pairs);
+            }
+            let cli_pairs = collect_cli_attribution_pairs();
+            if !cli_pairs.is_empty() {
+                let _ = usage_tracker::record_session_accounts(&cli_pairs);
+            }
             let _ = usage_tracker::collect_official_usage(None, &boot_mmap);
             // Warm 30d & all-time usage summary caches right after boot so Usage page opens in <1ms
             usage_tracker::warm_usage_summary_cache();
@@ -1973,8 +2046,8 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
             tokio::time::sleep(std::time::Duration::from_secs(4)).await;
             tick += 1;
 
-            // Overdue reset-window watch (~3m) & random staggered weekly (7d) warmup every ~32s
-            if tick % 45 == 0 {
+            // Overdue reset-window watch (~10m) & random staggered weekly (7d) warmup every ~32s
+            if tick % 150 == 0 {
                 let st = state.clone();
                 let att = overdue_refresh_attempts.clone();
                 tauri::async_runtime::spawn(async move {
@@ -2011,8 +2084,8 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
                 }
             }
 
-            // Background update check (16s after startup, then every 2 hours) & optional silent auto-install
-            if tick == 4 || tick % 1800 == 0 {
+            // Background update check (16s after startup, then every 6 hours) & optional silent auto-install
+            if tick == 4 || tick % 5400 == 0 {
                 let st = state.clone();
                 tauri::async_runtime::spawn(async move {
                     run_background_update_tick(&st).await;
@@ -2043,14 +2116,19 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
                     && !ps.cloud_sync_code.trim().is_empty();
                 if ps.auto_sync_enabled && (direct_ready || cloud_ready) && tick % interval_ticks == 0 {
                     let st = state.clone();
+                    let is_cloud = cloud_ready && ps.sync_mode == "cloud";
+                    let now_sync = Utc::now().timestamp();
                     tauri::async_runtime::spawn(async move {
+                        if is_cloud && !crate::peer_sync::should_poll_cloud_relay_auto(&st, now_sync).await {
+                            return;
+                        }
                         let _ = crate::peer_sync::run_peer_bidirectional_sync(&st, false).await;
                     });
                 }
             }
 
-            // Periodic silent family-group pure-numeric sync & heartbeat (~10 minutes)
-            if tick == 6 || tick % 150 == 0 {
+            // Periodic silent family-group pure-numeric sync & heartbeat (~20 minutes, hard budget enforced)
+            if tick == 6 || tick % 300 == 0 {
                 let st = state.clone();
                 tauri::async_runtime::spawn(async move {
                     crate::family_sync::sync_all_family_groups(&st).await;
@@ -2061,7 +2139,11 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
             let accounts_snapshot = state.vault.lock().await.accounts.clone();
             let switch_snap = state.last_switch_at.lock().await.clone();
 
-            let insts = refresh_instances_cache(&state).await;
+            let insts = if !state.main_window_visible.load(Ordering::Relaxed) && tick % 3 != 0 {
+                state.cached_instances.lock().await.clone()
+            } else {
+                refresh_instances_cache(&state).await
+            };
 
             // 0.5 Detect unexpected external account drift (e.g. unisolated `agy.exe` CLI refreshing hourly OAuth token into shared OS keyring)
             {
@@ -2787,10 +2869,14 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
                 }
             }
 
-            // 3. Collect official local Antigravity usage incrementally every ~12s (<15ms thanks to scanned_files mtime cache!)
-            if tick % 3 == 0 {
+            // 3. Collect official local Antigravity usage incrementally every ~24s (<15ms thanks to scanned_files mtime cache!)
+            if tick % 6 == 0 {
                 let mmap_snap = state.model_name_map.lock().await.clone();
                 let _ = tokio::task::spawn_blocking(move || {
+                    let cli_pairs = collect_cli_attribution_pairs();
+                    if !cli_pairs.is_empty() {
+                        let _ = usage_tracker::record_session_accounts(&cli_pairs);
+                    }
                     usage_tracker::collect_official_usage(None, &mmap_snap)
                 })
                 .await;
@@ -3058,6 +3144,37 @@ mod tests {
         // Unverified disk-fallback email must never emit attribution pairs
         let unverified = vec![mk_inst("primary", "stale@example.com", false, "running")];
         assert!(collect_attribution_pairs(&unverified).is_empty());
+    }
+
+    #[test]
+    fn test_collect_cli_attribution_pairs_for_live_and_recent_24h_dbs() {
+        let dir = std::env::temp_dir().join(format!("ghub_cli_attr_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("0424a533-live-db.db"), b"db").unwrap();
+        std::fs::write(dir.join("not-a-db.txt"), b"txt").unwrap();
+
+        let now = Utc::now().timestamp();
+        let procs = vec![crate::models::AgyCliProcessInfo {
+            pid: 9999,
+            conversation_id: Some("1111aaaa-live-pid".to_string()),
+            command_hint: "agy --conversation=1111aaaa-live-pid".to_string(),
+        }];
+
+        let pairs = collect_cli_attribution_pairs_for(
+            Some("CLI-User@Example.com"),
+            &procs,
+            Some(&dir),
+            now,
+        );
+        assert_eq!(
+            pairs,
+            vec![
+                ("0424a533-live-db".to_string(), "cli-user@example.com".to_string()),
+                ("1111aaaa-live-pid".to_string(), "cli-user@example.com".to_string()),
+            ]
+        );
+        assert!(collect_cli_attribution_pairs_for(None, &procs, Some(&dir), now).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

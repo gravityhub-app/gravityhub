@@ -129,6 +129,73 @@ let acc_proxy = a.proxy_url.clone();
     }))
 }
 
+async fn api_cli_status() -> Json<Value> {
+    let cli = tokio::task::spawn_blocking(instances::collect_agy_cli_status)
+        .await
+        .unwrap_or_default();
+    Json(json!({
+        "ok": true,
+        "cli": cli,
+    }))
+}
+
+async fn api_cli_switch(
+    State(state): State<Arc<SharedState>>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let email = body
+        .get("email")
+        .or_else(|| body.get("target"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let restart_id = body
+        .get("restart_conversation_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match instances::switch_agy_cli_account(&state, &email, restart_id.as_deref()).await {
+        Ok(msg) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "message": msg,
+                "cli": instances::collect_agy_cli_status(),
+            })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        ),
+    }
+}
+
+async fn api_cli_shared_server(Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
+    let enabled = body
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let res = tokio::task::spawn_blocking(move || instances::set_agy_shared_server_env(enabled))
+        .await
+        .map_err(|e| format!("后台任务异常: {e}"))
+        .and_then(|r| r);
+    match res {
+        Ok(msg) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "message": msg,
+                "cli": instances::collect_agy_cli_status(),
+            })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        ),
+    }
+}
+
 async fn api_instances(State(state): State<Arc<SharedState>>) -> Json<Value> {
     let accounts = state.vault.lock().await.accounts.clone();
     let pending = state.pending_failover.lock().await.clone();
@@ -1697,6 +1764,9 @@ pub fn spawn_http_bridge(state: Arc<SharedState>, app_handle: tauri::AppHandle, 
             .route("/api/agy/locks", get(api_locks))
             .route("/api/agy/instances", get(api_instances))
             .route("/api/agy/switch", post(api_switch_account))
+            .route("/api/agy/cli", get(api_cli_status))
+            .route("/api/agy/cli/switch", post(api_cli_switch))
+            .route("/api/agy/cli/shared-server", post(api_cli_shared_server))
             .route("/api/switch_events", get(api_switch_events))
             .route("/api/agy/launch", post(api_launch_slot))
             .route("/api/cli/slots", get(api_list_cli_slots))
