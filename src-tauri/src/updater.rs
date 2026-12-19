@@ -31,6 +31,16 @@ pub fn current_platform_key() -> String {
 pub fn builtin_changelog() -> Vec<ReleaseChangelogEntry> {
     vec![
         ReleaseChangelogEntry {
+            version: "0.3.8".to_string(),
+            published_at: "2026-12-19".to_string(),
+            title: "Fix Antigravity CLI Account Switching & 10x Faster Manual Quota Refresh".to_string(),
+            notes: vec![
+                "Fixed `agy` CLI switching on Windows/macOS: writes shared OS keyring (`gemini:antigravity` / Keychain) alongside `~/.gemini/antigravity-cli/antigravity-oauth-token`, adds read-back verification, and coordinates with Primary Keyring Guard so deliberate CLI switches are never reverted".to_string(),
+                "Updated `read_primary_cli_email` to match `agy` ChainedAuth precedence (OS keyring first on Windows/macOS) and surface `keyring_mismatch` badges instead of false-success displays".to_string(),
+                "Accelerated manual quota refresh (~68s down to a few seconds): pooled per-proxy HTTP clients, parallelized `loadCodeAssist` + `retrieveUserQuotaSummary` + `fetchAvailableModels`, skipped guaranteed-403 summary calls for confirmed free-tier accounts, skipped `validation_required` by default, and enabled 3-way bounded concurrency with hot-first incremental flushing (background polling stays strictly serial and conservative)".to_string(),
+            ],
+        },
+        ReleaseChangelogEntry {
             version: "0.3.7".to_string(),
             published_at: "2026-12-19".to_string(),
             title: "Headless Linux Daemon (gravityhubd), Cloud VM One-Shot Sync & Full ghub CLI Parity".to_string(),

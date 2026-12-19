@@ -979,9 +979,17 @@ async fn api_test_proxy(Json(req): Json<TestProxyReq>) -> Json<crate::models::Pr
     Json(crate::google_api::test_proxy_connectivity(req.proxy_url.as_deref()).await)
 }
 
-async fn api_refresh_quotas(State(state): State<Arc<SharedState>>) -> Json<Value> {
+async fn api_refresh_quotas(
+    State(state): State<Arc<SharedState>>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Json<Value> {
     let t0 = std::time::Instant::now();
-    crate::daemon::run_silent_tos_and_quota_check(state.clone()).await;
+    let include_validation = params
+        .get("include_validation")
+        .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let (ok_cnt, err_cnt, skipped_cnt) =
+        crate::daemon::refresh_all_quotas_fast(state.clone(), include_validation).await;
     let accounts = state.vault.lock().await.accounts.clone();
     let sample: Vec<Value> = accounts
         .iter()
@@ -1002,6 +1010,9 @@ async fn api_refresh_quotas(State(state): State<Arc<SharedState>>) -> Json<Value
     Json(json!({
         "ok": true,
         "elapsed_ms": t0.elapsed().as_millis(),
+        "refreshed_ok": ok_cnt,
+        "refreshed_err": err_cnt,
+        "skipped_validation": skipped_cnt,
         "with_quota": sample.len(),
         "sample": sample
     }))

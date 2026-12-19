@@ -479,6 +479,8 @@ export interface AgyCliStatus {
   installed: boolean;
   exe_path: string | null;
   email: string | null;
+  file_email?: string | null;
+  keyring_mismatch?: boolean;
   shared_server_enabled: boolean;
   shared_server_running: boolean;
   shared_server_pid: number | null;

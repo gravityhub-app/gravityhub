@@ -45,6 +45,7 @@ pub struct SharedState {
     pub full_quota_refresh_lock: Mutex<()>,
     pub quota_failure_backoff: Mutex<HashMap<String, (u32, i64)>>,
     pub next_hot_quota_check_at: AtomicI64,
+    pub cli_override_keyring_email: Mutex<Option<String>>,
 }
 
 impl SharedState {
@@ -82,6 +83,7 @@ impl SharedState {
             full_quota_refresh_lock: Mutex::new(()),
             quota_failure_backoff: Mutex::new(HashMap::new()),
             next_hot_quota_check_at: AtomicI64::new(0),
+            cli_override_keyring_email: Mutex::new(None),
         }
     }
 }
@@ -119,6 +121,8 @@ pub async fn mark_slot_switch_finished(
             .await
             .insert(slot_id.to_string(), em.clone());
         if slot_id == "primary" {
+            // An explicit primary desktop switch reclaims the shared OS keyring from any prior CLI override.
+            *state.cli_override_keyring_email.lock().await = None;
             let mut s = state.settings.lock().await;
             if s.desired_primary_email.as_deref() != Some(em.as_str()) {
                 s.desired_primary_email = Some(em);
@@ -284,6 +288,12 @@ async fn run_primary_keyring_guard_tick(
             expected_email,
             polluted_email,
         } => {
+            // Respect deliberate CLI account switches initiated by the user via GravityHub.
+            if let Some(cli_override) = state.cli_override_keyring_email.lock().await.clone() {
+                if cli_override.eq_ignore_ascii_case(&polluted_email) {
+                    return;
+                }
+            }
             // If the user is actively signed in via Antigravity 2.40+ official unified credential
             // matching `live`, never overwrite/delete their unified session just because a legacy file differs.
             if unified_matches_live {
@@ -1322,6 +1332,143 @@ pub async fn run_silent_tos_and_quota_check(state: Arc<SharedState>) {
         let _ = vault::save_vault(&guard);
         crate::runtime::emit_event(&state, "instances-changed", ());
     }
+}
+
+/// Fast manual batch quota refresh with controlled low concurrency (3 workers),
+/// short jitter (150-350ms), hot-first ordering, and incremental vault flush so the UI
+/// updates running accounts immediately instead of waiting for the entire pool.
+/// By default skips `validation_required` accounts (which can still be rechecked per card).
+/// Background automatic polling remains strictly serial with 2-5.5s jitter.
+pub async fn refresh_all_quotas_fast(
+    state: Arc<SharedState>,
+    include_validation_required: bool,
+) -> (usize, usize, usize) {
+    let Ok(_guard) = state.full_quota_refresh_lock.try_lock() else {
+        return (0, 0, 0);
+    };
+
+    let (accounts, insts) = {
+        let v = state.vault.lock().await;
+        let insts = state.cached_instances.lock().await.clone();
+        (v.accounts.clone(), insts)
+    };
+    let family_emails = read_family_bound_emails_best_effort();
+    let now = Utc::now().timestamp();
+    let hot_set = collect_hot_account_emails(&accounts, &insts, false, &family_emails, now);
+
+    let mut targets: Vec<(bool, AccountRecord)> = Vec::new();
+    let mut skipped_cnt = 0usize;
+    for acc in accounts {
+        if acc.disabled
+            || acc.tos_status == "auth_expired"
+            || acc.tos_status == "tos_violation"
+        {
+            continue;
+        }
+        if !include_validation_required && acc.tos_status == "validation_required" {
+            skipped_cnt += 1;
+            continue;
+        }
+        let is_hot = hot_set.contains(&acc.email.trim().to_lowercase());
+        targets.push((is_hot, acc));
+    }
+    // Refresh hot/active accounts first so the UI reflects them immediately.
+    targets.sort_by_key(|(is_hot, _)| if *is_hot { 0u8 } else { 1u8 });
+
+    if targets.is_empty() {
+        return (0, 0, skipped_cnt);
+    }
+
+    let concurrency = 3usize.min(targets.len());
+    let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for (idx, (_is_hot, mut acc)) in targets.into_iter().enumerate() {
+        let sem_c = sem.clone();
+        let st_c = state.clone();
+        join_set.spawn(async move {
+            let Ok(_permit) = sem_c.acquire_owned().await else {
+                return (acc, false, false);
+            };
+            if idx >= concurrency {
+                stagger_delay_ms(150, 350).await;
+            }
+            let prev_status = acc.tos_status.clone();
+            let prev_checked = acc.tos_checked_at;
+            let prev_tok = acc.access_token.clone();
+            let ok = match crate::google_api::build_http_client_for_account(&acc) {
+                Ok(client) => crate::google_api::fetch_account_quota(&client, &mut acc)
+                    .await
+                    .is_ok(),
+                Err(_) => false,
+            };
+            let attempt_now = Utc::now().timestamp();
+            record_quota_attempt_outcome(&st_c, &acc.email, ok, attempt_now).await;
+            let dirty = ok
+                || account_metadata_mutated(&prev_status, prev_checked, prev_tok.as_deref(), &acc);
+            (acc, ok, dirty)
+        });
+    }
+
+    let mut ok_cnt = 0usize;
+    let mut err_cnt = 0usize;
+    let mut pending_flush: Vec<AccountRecord> = Vec::new();
+    let mut last_flush = std::time::Instant::now();
+
+    while let Some(res) = join_set.join_next().await {
+        let Ok((acc, ok, dirty)) = res else {
+            err_cnt += 1;
+            continue;
+        };
+        if ok {
+            ok_cnt += 1;
+        } else {
+            err_cnt += 1;
+        }
+        if dirty {
+            pending_flush.push(acc);
+        }
+        if !pending_flush.is_empty()
+            && (pending_flush.len() >= 3 || last_flush.elapsed().as_millis() >= 800)
+        {
+            let batch = std::mem::take(&mut pending_flush);
+            let mut guard = state.vault.lock().await;
+            for item in batch {
+                if let Some(slot) = guard
+                    .accounts
+                    .iter_mut()
+                    .find(|a| a.email.eq_ignore_ascii_case(&item.email))
+                {
+                    *slot = item;
+                }
+            }
+            let _ = vault::save_vault(&guard);
+            drop(guard);
+            crate::runtime::emit_event(&state, "instances-changed", ());
+            last_flush = std::time::Instant::now();
+        }
+    }
+
+    if !pending_flush.is_empty() {
+        let mut guard = state.vault.lock().await;
+        for item in pending_flush {
+            if let Some(slot) = guard
+                .accounts
+                .iter_mut()
+                .find(|a| a.email.eq_ignore_ascii_case(&item.email))
+            {
+                *slot = item;
+            }
+        }
+        let _ = vault::save_vault(&guard);
+        drop(guard);
+        crate::runtime::emit_event(&state, "instances-changed", ());
+    }
+
+    state
+        .last_full_quota_refresh_at
+        .store(Utc::now().timestamp(), Ordering::Relaxed);
+    (ok_cnt, err_cnt, skipped_cnt)
 }
 
 /// Re-probe a single account's real Google TOS / verification / OAuth status and refresh its quota when healthy.

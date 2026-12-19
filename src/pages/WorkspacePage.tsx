@@ -1092,6 +1092,14 @@ export function WorkspacePage({
                 >
                   {snapshot.agy_cli.email || '未登录账号'}
                 </span>
+                {snapshot.agy_cli.keyring_mismatch && (
+                  <span
+                    className="badge badge-warn"
+                    title={`系统凭据：${snapshot.agy_cli.email || '未知'} / 文件凭据：${snapshot.agy_cli.file_email || '未知'}`}
+                  >
+                    凭据不一致
+                  </span>
+                )}
               </div>
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>

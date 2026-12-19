@@ -975,9 +975,23 @@ pub fn count_running_agy_cli_processes() -> usize {
     discover_agy_cli_processes().len()
 }
 
-pub fn read_primary_cli_email() -> Option<String> {
+pub fn read_primary_cli_file_email() -> Option<String> {
     let raw = credential::read_primary_cli_token_file()?;
     extract_email_from_token_json(&raw)
+}
+
+/// Effective email seen by standalone `agy` CLI:
+/// - On Windows/macOS, `agy` `ChainedAuth` prioritizes the shared OS keyring (`gemini:antigravity`),
+///   falling back to `~/.gemini/antigravity-cli/antigravity-oauth-token`.
+/// - On Linux, reads `~/.gemini/antigravity-cli/antigravity-oauth-token`.
+pub fn read_primary_cli_email() -> Option<String> {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        if let Some(kr) = read_primary_keyring_email() {
+            return Some(kr);
+        }
+    }
+    read_primary_cli_file_email()
 }
 
 pub fn is_agy_shared_server_env_enabled() -> bool {
@@ -1057,6 +1071,11 @@ pub fn find_recent_cli_conversation_id() -> Option<String> {
 pub fn collect_agy_cli_status() -> AgyCliStatus {
     let exe = detect_agy_cli_exe();
     let email = read_primary_cli_email();
+    let file_email = read_primary_cli_file_email();
+    let keyring_mismatch = match (&email, &file_email) {
+        (Some(eff), Some(fe)) => !eff.trim().eq_ignore_ascii_case(fe.trim()),
+        _ => false,
+    };
     let shared_info = std::fs::read_to_string(agy_shared_server_discovery_path())
         .ok()
         .and_then(|raw| parse_agy_shared_server_json(&raw))
@@ -1070,6 +1089,8 @@ pub fn collect_agy_cli_status() -> AgyCliStatus {
         installed: exe.is_some(),
         exe_path: exe.map(|p| p.to_string_lossy().to_string()),
         email,
+        file_email,
+        keyring_mismatch,
         shared_server_enabled: is_agy_shared_server_env_enabled() || shared_info.is_some(),
         shared_server_running: shared_info.is_some(),
         shared_server_pid: shared_info.as_ref().map(|s| s.pid),
@@ -1189,8 +1210,75 @@ pub async fn switch_agy_cli_account(
         let _ = crate::vault::save_vault(&v);
     }
 
+    let prev_cli_email = read_primary_cli_email().unwrap_or_default();
     let payload = credential::build_compact_antigravity_oauth_payload(&acc, &access_token);
-    credential::write_primary_cli_token_only(&payload)?;
+    // Write shared OS keyring (`gemini:antigravity` on Windows / Keychain on macOS) AND
+    // `~/.gemini/antigravity-cli/antigravity-oauth-token` without touching desktop primary's
+    // `jetski-standalone-oauth-token` file, so newly launched `agy` picks up the target account immediately.
+    credential::write_primary_credential_store_only(&payload)?;
+
+    // Coordinate with Primary Keyring Guard so it won't revert this deliberate CLI switch back
+    // to another running desktop primary account 4 seconds later.
+    {
+        let mut guard = state.cli_override_keyring_email.lock().await;
+        *guard = Some(target.clone());
+    }
+
+    // Read-back verification against the exact store `agy` prioritizes.
+    let verified_email = read_primary_cli_email();
+    if verified_email
+        .as_deref()
+        .map(|s| !s.trim().eq_ignore_ascii_case(&target))
+        .unwrap_or(true)
+    {
+        let got = verified_email.unwrap_or_else(|| "none".to_string());
+        return Err(format!(
+            "CLI 凭据写入后回读校验不一致（期望 {}，实际 {}）",
+            acc.email, got
+        ));
+    }
+
+    let primary_diff_note = {
+        let insts = state.cached_instances.lock().await;
+        insts
+            .iter()
+            .find(|i| i.is_primary && i.running)
+            .and_then(|i| i.email.as_deref())
+            .filter(|em| !em.trim().is_empty() && !em.trim().eq_ignore_ascii_case(&target))
+            .map(|prim| {
+                format!(
+                    "（已同步系统主凭据供 agy 立即生效，防反写守卫已放行本次切换；当前运行中的桌面主窗仍保持 {prim}）"
+                )
+            })
+            .unwrap_or_default()
+    };
+
+    let tier_label = acc
+        .quota
+        .as_ref()
+        .map(|q| q.plan_tier.clone())
+        .unwrap_or_default();
+    let switched_to = acc.email.clone();
+    let log_reason = if primary_diff_note.is_empty() {
+        format!("CLI 系统凭据与令牌文件已同步切换至 {switched_to}（回读核验通过）")
+    } else {
+        format!("CLI 系统凭据与令牌文件已同步切换至 {switched_to}（回读核验通过）{primary_diff_note}")
+    };
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = crate::usage_tracker::record_switch_event(
+            "cli",
+            &prev_cli_email,
+            &switched_to,
+            "cli_switch",
+            &tier_label,
+            None,
+            None,
+            true,
+            "ok",
+            &log_reason,
+        );
+    })
+    .await;
 
     let outcome = sync_agy_cli_on_primary_switch();
     if let Some(cid) = restart_conversation_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1234,12 +1322,12 @@ pub async fn switch_agy_cli_account(
             }
         }
         return Ok(format!(
-            "CLI 凭据已切换至 {}，并已重连会话 {cid}（请在新终端继续交互）",
+            "CLI 凭据已切换至 {}，并已重连会话 {cid}（请在新终端继续交互）{primary_diff_note}",
             acc.email
         ));
     }
 
-    let base_msg = format!("CLI 凭据已切换至 {}", acc.email);
+    let base_msg = format!("CLI 凭据已切换至 {}{primary_diff_note}", acc.email);
     Ok(append_agy_cli_sync_hint(base_msg, &outcome))
 }
 

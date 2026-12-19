@@ -994,6 +994,10 @@ pub struct AgyCliStatus {
     pub installed: bool,
     pub exe_path: Option<String>,
     pub email: Option<String>,
+    #[serde(default)]
+    pub file_email: Option<String>,
+    #[serde(default)]
+    pub keyring_mismatch: bool,
     pub shared_server_enabled: bool,
     pub shared_server_running: bool,
     pub shared_server_pid: Option<u32>,

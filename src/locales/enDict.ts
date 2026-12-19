@@ -111,6 +111,7 @@ export const EXACT_EN: Record<string, string> = {
   '导出 JSON': 'Export JSON',
   '查看、复制或下载全部/可用账号 JSON': 'Inspect, copy, or download all/healthy account JSON',
   '刷新配额': 'Refresh Quotas',
+  '凭据不一致': 'Credential Mismatch',
   '刷新': 'Refresh',
   '刷新中...': 'Refreshing...',
   '取消': 'Cancel',

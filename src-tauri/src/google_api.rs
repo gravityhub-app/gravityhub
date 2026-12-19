@@ -675,17 +675,28 @@ pub fn build_http_client() -> Client {
     builder.build().unwrap_or_else(|_| Client::new())
 }
 
-/// Build an isolated HTTP client for a specific proxy configuration (Fail-Closed).
+static HTTP_CLIENT_POOL: std::sync::OnceLock<std::sync::RwLock<std::collections::HashMap<String, Client>>> =
+    std::sync::OnceLock::new();
+
+/// Build or reuse a pooled HTTP client for a specific proxy configuration (Fail-Closed).
 /// When an explicit `proxy_url` is invalid or fails to construct, this returns `Err`
 /// and MUST NEVER silently fall back to the default system network/IP.
 pub fn build_http_client_for_proxy(proxy_url: Option<&str>) -> Result<Client, String> {
-    match normalize_proxy_url(proxy_url)? {
-        None => Ok(build_http_client()),
+    let normalized = normalize_proxy_url(proxy_url)?;
+    let key = normalized.clone().unwrap_or_default();
+    let pool = HTTP_CLIENT_POOL.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+    if let Ok(guard) = pool.read() {
+        if let Some(cached) = guard.get(&key) {
+            return Ok(cached.clone());
+        }
+    }
+    let client = match normalized {
+        None => build_http_client(),
         Some(mode) if mode == "direct" => Client::builder()
             .no_proxy()
             .timeout(std::time::Duration::from_secs(20))
             .build()
-            .map_err(|e| format!("构造直连 HTTP 客户端失败: {e}")),
+            .map_err(|e| format!("构造直连 HTTP 客户端失败: {e}"))?,
         Some(url) => {
             let proxy = reqwest::Proxy::all(&url)
                 .map_err(|e| format!("无效的代理地址 ({e})"))?;
@@ -694,9 +705,13 @@ pub fn build_http_client_for_proxy(proxy_url: Option<&str>) -> Result<Client, St
                 .proxy(proxy)
                 .timeout(std::time::Duration::from_secs(20))
                 .build()
-                .map_err(|e| format!("构造代理 HTTP 客户端失败: {e}"))
+                .map_err(|e| format!("构造代理 HTTP 客户端失败: {e}"))?
         }
+    };
+    if let Ok(mut guard) = pool.write() {
+        guard.insert(key, client.clone());
     }
+    Ok(client)
 }
 
 pub fn build_http_client_for_account(acc: &AccountRecord) -> Result<Client, String> {
@@ -1078,58 +1093,93 @@ pub async fn fetch_account_quota(
         }
     };
 
-    // 1. loadCodeAssist (valid minimal metadata payload) to get exact cloudaicompanionProject & tier
+    // 1. Optimize round-trips:
+    // - When an account already has a `project_id` and is NOT known free-tier, issue
+    //   `loadCodeAssist`, `retrieveUserQuotaSummary`, and `fetchAvailableModels` in parallel (1 RTT).
+    // - Otherwise fetch `loadCodeAssist` first so free-tier accounts skip the guaranteed-403 summary call.
     let mut plan_tier = acc
         .quota
         .as_ref()
         .map(|q| q.plan_tier.clone())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "FREE".to_string());
+    let cached_known_free = acc
+        .quota
+        .as_ref()
+        .map(|q| crate::models::is_free_plan_tier(&q.plan_tier))
+        .unwrap_or(false);
+    let cached_project = acc
+        .project_id
+        .clone()
+        .filter(|s| !s.trim().is_empty());
     let mut raw_user_tier: Option<String> = None;
     let mut raw_tier_for_log: Option<String> = None;
-    if let Ok(resp) = client
-        .post(format!("{CLOUDCODE_BASE}/v1internal:loadCodeAssist"))
-        .bearer_auth(&token)
-        .header("User-Agent", get_cloudcode_user_agent())
-        .json(&json!({
-            "metadata": {
-                "ideType": "ANTIGRAVITY"
-            }
-        }))
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            if let Ok(v) = resp.json::<Value>().await {
-                if let Some(pid) = v.get("cloudaicompanionProject").and_then(|x| x.as_str()) {
-                    if !pid.is_empty() {
-                        acc.project_id = Some(pid.to_string());
-                    }
-                }
-                let tier_id = v
-                    .pointer("/paidTier/id")
-                    .or_else(|| v.pointer("/currentTier/id"))
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("");
-                if !tier_id.is_empty() {
-                    raw_tier_for_log = Some(tier_id.to_string());
-                }
-                if !tier_id.is_empty() && tier_id != "free-tier" && tier_id != "legacy-tier" {
-                    raw_user_tier = Some(tier_id.to_string());
-                }
-                let tier_name = v
-                    .pointer("/paidTier/name")
-                    .or_else(|| v.pointer("/currentTier/name"))
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("");
-                if !tier_id.trim().is_empty() || !tier_name.trim().is_empty() {
-                    plan_tier = classify_subscription_tier(tier_id, tier_name);
-                }
+
+    let parse_load_assist = |v: &Value,
+                             project_out: &mut Option<String>,
+                             raw_user_tier_out: &mut Option<String>,
+                             raw_tier_log_out: &mut Option<String>,
+                             plan_tier_out: &mut String| {
+        if let Some(pid) = v.get("cloudaicompanionProject").and_then(|x| x.as_str()) {
+            if !pid.is_empty() {
+                *project_out = Some(pid.to_string());
             }
         }
-    }
+        let tier_id = v
+            .pointer("/paidTier/id")
+            .or_else(|| v.pointer("/currentTier/id"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        if !tier_id.is_empty() {
+            *raw_tier_log_out = Some(tier_id.to_string());
+        }
+        if !tier_id.is_empty() && tier_id != "free-tier" && tier_id != "legacy-tier" {
+            *raw_user_tier_out = Some(tier_id.to_string());
+        }
+        let tier_name = v
+            .pointer("/paidTier/name")
+            .or_else(|| v.pointer("/currentTier/name"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        if !tier_id.trim().is_empty() || !tier_name.trim().is_empty() {
+            *plan_tier_out = classify_subscription_tier(tier_id, tier_name);
+        }
+    };
 
-    // 2. retrieveUserQuotaSummary returns true proportional remainingFraction for 5h / weekly / Argon / Claude
+    let fetch_load_assist = || async {
+        let resp = client
+            .post(format!("{CLOUDCODE_BASE}/v1internal:loadCodeAssist"))
+            .bearer_auth(&token)
+            .header("User-Agent", get_cloudcode_user_agent())
+            .json(&json!({
+                "metadata": {
+                    "ideType": "ANTIGRAVITY"
+                }
+            }))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json::<Value>().await.ok()
+    };
+
+    let fetch_summary = |proj: &str| {
+        let proj = proj.to_string();
+        let tok = token.clone();
+        async move {
+            client
+                .post(format!("{CLOUDCODE_BASE}/v1internal:retrieveUserQuotaSummary"))
+                .bearer_auth(&tok)
+                .header("User-Agent", get_cloudcode_user_agent())
+                .json(&json!({ "project": proj }))
+                .send()
+                .await
+        }
+    };
+
+    // 2. Execute quota summary & model coverage requests
     let mut five_h = QuotaWindow {
         remaining_pct: 0.0,
         reset_time: None,
@@ -1151,47 +1201,114 @@ pub async fn fetch_account_quota(
         status: "unknown".to_string(),
     };
 
-    let body = json!({
-        "project": acc.project_id.clone().unwrap_or_default()
-    });
-    let resp = client
-        .post(format!("{CLOUDCODE_BASE}/v1internal:retrieveUserQuotaSummary"))
-        .bearer_auth(&token)
-        .header("User-Agent", get_cloudcode_user_agent())
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("查询配额网络失败: {e}"))?;
-
     let mut summary_val: Option<Value> = None;
     let mut degraded_from_403 = false;
+    let coverage: ModelCoverageResult;
 
-    if !resp.status().is_success() {
-        let code = resp.status();
-        let txt = resp.text().await.unwrap_or_default();
-        if txt.contains("TOS_VIOLATION") || txt.contains("ACCOUNT_DISABLED") {
-            acc.tos_status = "tos_violation".to_string();
-            acc.tos_reason = Some("Google 服务条款受限 (TOS_VIOLATION)".to_string());
-            acc.tos_checked_at = Some(Utc::now().timestamp());
-            return Err(format!("查询配额失败 ({code})"));
+    if let (Some(ref proj), false) = (&cached_project, cached_known_free) {
+        let (la_opt, sum_res, cov) = tokio::join!(
+            fetch_load_assist(),
+            fetch_summary(proj),
+            fetch_account_model_coverage(client, &token, proj, None)
+        );
+        if let Some(ref v) = la_opt {
+            parse_load_assist(
+                v,
+                &mut acc.project_id,
+                &mut raw_user_tier,
+                &mut raw_tier_for_log,
+                &mut plan_tier,
+            );
         }
-        if is_subscription_required_403(code.as_u16(), &txt, &plan_tier) {
-            // Free-tier accounts legitimately get 403 SUBSCRIPTION_REQUIRED on retrieveUserQuotaSummary.
-            // Continue to fetchAvailableModels to populate real free-tier model coverage & 7d quotas.
-            plan_tier = "FREE".to_string();
+        let resp = sum_res.map_err(|e| format!("查询配额网络失败: {e}"))?;
+        if !resp.status().is_success() {
+            let code = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            if txt.contains("TOS_VIOLATION") || txt.contains("ACCOUNT_DISABLED") {
+                acc.tos_status = "tos_violation".to_string();
+                acc.tos_reason = Some("Google 服务条款受限 (TOS_VIOLATION)".to_string());
+                acc.tos_checked_at = Some(Utc::now().timestamp());
+                return Err(format!("查询配额失败 ({code})"));
+            }
+            if is_subscription_required_403(code.as_u16(), &txt, &plan_tier) {
+                plan_tier = "FREE".to_string();
+                if raw_tier_for_log.is_none() {
+                    raw_tier_for_log = Some("free-tier".to_string());
+                }
+                degraded_from_403 = true;
+            } else {
+                return Err(format!("查询配额失败 ({code})"));
+            }
+        } else {
+            let val: Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("解析配额响应失败: {e}"))?;
+            summary_val = Some(val);
+        }
+        coverage = cov;
+    } else {
+        if let Some(ref v) = fetch_load_assist().await {
+            parse_load_assist(
+                v,
+                &mut acc.project_id,
+                &mut raw_user_tier,
+                &mut raw_tier_for_log,
+                &mut plan_tier,
+            );
+        }
+        let project_str = acc.project_id.clone().unwrap_or_default();
+        if crate::models::is_free_plan_tier(&plan_tier) {
+            // Skip guaranteed-403 retrieveUserQuotaSummary for confirmed free-tier accounts.
+            degraded_from_403 = true;
             if raw_tier_for_log.is_none() {
                 raw_tier_for_log = Some("free-tier".to_string());
             }
-            degraded_from_403 = true;
+            coverage = fetch_account_model_coverage(
+                client,
+                &token,
+                &project_str,
+                raw_user_tier.as_deref(),
+            )
+            .await;
         } else {
-            return Err(format!("查询配额失败 ({code})"));
+            let (sum_res, cov) = tokio::join!(
+                fetch_summary(&project_str),
+                fetch_account_model_coverage(
+                    client,
+                    &token,
+                    &project_str,
+                    raw_user_tier.as_deref()
+                )
+            );
+            let resp = sum_res.map_err(|e| format!("查询配额网络失败: {e}"))?;
+            if !resp.status().is_success() {
+                let code = resp.status();
+                let txt = resp.text().await.unwrap_or_default();
+                if txt.contains("TOS_VIOLATION") || txt.contains("ACCOUNT_DISABLED") {
+                    acc.tos_status = "tos_violation".to_string();
+                    acc.tos_reason = Some("Google 服务条款受限 (TOS_VIOLATION)".to_string());
+                    acc.tos_checked_at = Some(Utc::now().timestamp());
+                    return Err(format!("查询配额失败 ({code})"));
+                }
+                if is_subscription_required_403(code.as_u16(), &txt, &plan_tier) {
+                    plan_tier = "FREE".to_string();
+                    if raw_tier_for_log.is_none() {
+                        raw_tier_for_log = Some("free-tier".to_string());
+                    }
+                    degraded_from_403 = true;
+                } else {
+                    return Err(format!("查询配额失败 ({code})"));
+                }
+            } else {
+                let val: Value = resp
+                    .json()
+                    .await
+                    .map_err(|e| format!("解析配额响应失败: {e}"))?;
+                summary_val = Some(val);
+            }
+            coverage = cov;
         }
-    } else {
-        let val: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("解析配额响应失败: {e}"))?;
-        summary_val = Some(val);
     }
 
     let mut dynamic_pools: Vec<NamedQuotaPool> = Vec::new();
@@ -1362,10 +1479,6 @@ pub async fn fetch_account_quota(
             };
         }
     }
-
-    let project_str = acc.project_id.clone().unwrap_or_default();
-    let coverage =
-        fetch_account_model_coverage(client, &token, &project_str, raw_user_tier.as_deref()).await;
 
     // When `retrieveUserQuotaSummary` returned 403 SUBSCRIPTION_REQUIRED (free-tier),
     // synthesize 7d quota pools from `fetchAvailableModels` per-model `quotaInfo`.

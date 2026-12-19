@@ -2,6 +2,13 @@
 
 All notable changes to GravityHub will be documented in this file.
 
+## [0.3.8] - 2026-12-19
+
+### Fixed & Improved
+- **Antigravity CLI Account Switching (Windows/macOS Keyring Sync + Guard Coordination)**: `switch_agy_cli_account` now updates both the shared OS keyring (`gemini:antigravity` / Keychain) and `~/.gemini/antigravity-cli/antigravity-oauth-token` without touching desktop primary's `jetski-standalone-oauth-token`, performs read-back verification, and coordinates with Primary Keyring Guard so deliberate CLI switches are never reverted back 4s later.
+- **Accurate CLI Identity & Mismatch Indicator**: `read_primary_cli_email` now follows `agy` `ChainedAuth` precedence (OS keyring first on Windows/macOS) and exposes `file_email` + `keyring_mismatch` in `AgyCliStatus`.
+- **10x Faster Manual Quota Refresh**: Added per-proxy pooled `reqwest::Client` reuse (Fail-Closed preserved), parallelized `loadCodeAssist` + `retrieveUserQuotaSummary` + `fetchAvailableModels`, skipped guaranteed-403 summary calls for confirmed free-tier accounts, and introduced `refresh_all_quotas_fast` (hot-first, 3-way concurrency, 150-350ms jitter, incremental vault flush, skips `validation_required` by default). Background automatic polling remains strictly serial with 2-5.5s jitter.
+
 ## [0.3.7] - 2026-12-19
 
 ### Added & Improved

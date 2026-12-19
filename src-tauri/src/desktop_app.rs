@@ -260,53 +260,8 @@ async fn save_json_export_file(filename: String, content: String) -> Result<Stri
 
 #[tauri::command]
 async fn refresh_all_quotas(state: State<'_, Arc<SharedState>>) -> Result<String, String> {
-    let accounts = state.vault.lock().await.accounts.clone();
-
-    let mut results: Vec<(AccountRecord, Option<bool>)> = Vec::with_capacity(accounts.len());
-    let mut made_network_call = false;
-    for mut acc in accounts {
-        if acc.disabled
-            || acc.tos_status == "auth_expired"
-            || acc.tos_status == "tos_violation"
-        {
-            results.push((acc, None));
-            continue;
-        }
-        if made_network_call {
-            daemon::stagger_delay_ms(600, 1500).await;
-        }
-        made_network_call = true;
-
-        let ok = match google_api::build_http_client_for_account(&acc) {
-            Ok(client) => google_api::fetch_account_quota(&client, &mut acc)
-                .await
-                .is_ok(),
-            Err(_) => false,
-        };
-        daemon::record_quota_attempt_outcome(
-            state.inner(),
-            &acc.email,
-            ok,
-            chrono::Utc::now().timestamp(),
-        )
-        .await;
-        results.push((acc, Some(ok)));
-    }
-
-    let mut ok_cnt = 0usize;
-    let mut err_cnt = 0usize;
-    let mut guard = state.vault.lock().await;
-    for (acc, res) in results {
-        match res {
-            Some(true) => ok_cnt += 1,
-            Some(false) => err_cnt += 1,
-            None => {}
-        }
-        if let Some(slot) = guard.accounts.iter_mut().find(|a| a.email == acc.email) {
-            *slot = acc;
-        }
-    }
-    vault::save_vault(&guard)?;
+    let (ok_cnt, err_cnt, skipped_cnt) =
+        daemon::refresh_all_quotas_fast(state.inner().clone(), false).await;
 
     // Also refresh instance cache in parallel
     let st = state.inner().clone();
@@ -314,7 +269,13 @@ async fn refresh_all_quotas(state: State<'_, Arc<SharedState>>) -> Result<String
         let _ = daemon::refresh_instances_cache(&st).await;
     });
 
-    Ok(format!("配额刷新完成：成功 {ok_cnt} 个，失败 {err_cnt} 个"))
+    if skipped_cnt > 0 {
+        Ok(format!(
+            "配额刷新完成：成功 {ok_cnt} 个，失败 {err_cnt} 个（已跳过 {skipped_cnt} 个待验证）"
+        ))
+    } else {
+        Ok(format!("配额刷新完成：成功 {ok_cnt} 个，失败 {err_cnt} 个"))
+    }
 }
 
 #[tauri::command]
