@@ -2,6 +2,13 @@
 
 All notable changes to GravityHub will be documented in this file.
 
+## [0.4.2] - 2026-12-21
+
+### Fixed & Hardened
+- **Updater Origin Scoping & Error Recovery**: Checked manifest URL origin before attaching saved bearer tokens in `check_for_updates`, added `UPDATE_CHECK_LOCK` to coalesce concurrent checks, and reset `update_state` to `error` on download HTTP failures so retries remain usable.
+- **Real CloudCode Metadata TTL & Error Propagation**: Tracked actual `loadCodeAssist`/`fetchAvailableModels` fetch timestamps separately from `quota.updated_at` so 6h metadata TTL expires properly; propagated `429/503` (with `Retry-After` honored in backoff) and `403 TOS_VIOLATION/VALIDATION_REQUIRED` out of `fetchAvailableModels` instead of swallowing errors.
+- **Strict Read-Only Paths & Persistent Relay Deduplication**: Reloaded and patched single Family profiles before saving so concurrent syncs never resurrect deleted profiles; made Family profile switching and HTTP bridge GET strictly read-only; persisted Cloud Relay upload signatures/watermarks across `--sync-once` runs; skipped marking `CLOUD_SEEN_PEERS` on failed usage merges; enforced `in_flight` guard in keyring healing; removed redundant post-import auto-recheck; reported busy lock contention accurately in `probe_all_tos`; and aligned Cloudflare deploy script cron to `0 */2 * * *`.
+
 ## [0.4.1] - 2026-12-21
 
 ### Fixed & Hardened

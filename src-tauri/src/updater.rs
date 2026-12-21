@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 static LAST_FETCHED_MANIFEST: Lazy<StdMutex<Option<(String, i64, UpdateManifest)>>> =
     Lazy::new(|| StdMutex::new(None));
+static UPDATE_CHECK_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
 
 pub fn current_app_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -34,6 +35,16 @@ pub fn current_platform_key() -> String {
 
 pub fn builtin_changelog() -> Vec<ReleaseChangelogEntry> {
     vec![
+        ReleaseChangelogEntry {
+            version: "0.4.2".to_string(),
+            published_at: "2026-12-21".to_string(),
+            title: "Round 5/6 Deep Hardening: Origin-Scoped Manifest Auth, Real Metadata TTL & Strict Read-Only Paths".to_string(),
+            notes: vec![
+                "Fixed manifest URL override auth scoping in `check_for_updates`, added `UPDATE_CHECK_LOCK` to prevent concurrent checks, and reset `update_state` to `error` on download HTTP failures so retry never locks up".to_string(),
+                "Tracked real CloudCode metadata fetch timestamps separately from `quota.updated_at` so 6h `loadCodeAssist`/`fetchAvailableModels` TTL actually refreshes; propagated `403 TOS_VIOLATION/VALIDATION_REQUIRED` and `429/503` errors out of `fetchAvailableModels` without blind retries, and honored `Retry-After` inside exponential backoff".to_string(),
+                "Fixed Family sync stale-config overwrite (reload & patch single profile before saving so removed profiles stay removed), made profile switching & HTTP bridge GET strictly read-only, persisted Cloud Relay upload signatures/watermarks across `--sync-once` runs, skipped updating `CLOUD_SEEN_PEERS` on failed usage merges, enforced `in_flight` lock in keyring heal, removed redundant post-import auto-recheck, and aligned Cloudflare deploy script cron to `0 */2 * * *`".to_string(),
+            ],
+        },
         ReleaseChangelogEntry {
             version: "0.4.1".to_string(),
             published_at: "2026-12-21".to_string(),
@@ -329,15 +340,19 @@ pub async fn check_for_updates(
     state: &Arc<SharedState>,
     manifest_url_override: Option<String>,
 ) -> Result<UpdateStatus, String> {
-    let (manifest_url, auth_token) = {
+    let Ok(_check_guard) = UPDATE_CHECK_LOCK.try_lock() else {
+        return Ok(get_cached_update_status(state).await);
+    };
+    let (configured_manifest_url, manifest_url, auth_token) = {
         let s = state.settings.lock().await;
+        let configured = resolve_effective_manifest_url(&s.update.manifest_url);
         let url = manifest_url_override
             .as_deref()
             .map(str::trim)
             .filter(|u| !u.is_empty())
             .map(|u| u.to_string())
-            .unwrap_or_else(|| resolve_effective_manifest_url(&s.update.manifest_url));
-        (url, s.update.auth_token.clone())
+            .unwrap_or_else(|| configured.clone());
+        (configured, url, s.update.auth_token.clone())
     };
 
     if manifest_url.is_empty() {
@@ -368,8 +383,10 @@ pub async fn check_for_updates(
         .get(&manifest_url)
         .header("Cache-Control", "no-cache")
         .header("Pragma", "no-cache");
-    if let Some(tok) = auth_token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        req = req.bearer_auth(tok);
+    if should_attach_auth_token_for_artifact(&configured_manifest_url, &manifest_url) {
+        if let Some(tok) = auth_token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            req = req.bearer_auth(tok);
+        }
     }
 
     let resp = match req.send().await {
@@ -660,12 +677,33 @@ pub async fn download_and_install_update(
             d_req = d_req.bearer_auth(tok);
         }
     }
-    let resp = d_req
-        .send()
-        .await
-        .map_err(|e| format!("下载更新包失败: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("下载更新包返回错误: {e}"))?;
+    let resp = match d_req.send().await {
+        Ok(r) => match r.error_for_status() {
+            Ok(ok_r) => ok_r,
+            Err(e) => {
+                let msg = format!("下载更新包返回错误: {e}");
+                let mut guard = state.update_state.lock().await;
+                guard.state = "error".to_string();
+                guard.error = Some(msg.clone());
+                guard.message = Some(msg.clone());
+                let snap = guard.clone();
+                drop(guard);
+                emit_update_status(state, &snap);
+                return Err(msg);
+            }
+        },
+        Err(e) => {
+            let msg = format!("下载更新包失败: {e}");
+            let mut guard = state.update_state.lock().await;
+            guard.state = "error".to_string();
+            guard.error = Some(msg.clone());
+            guard.message = Some(msg.clone());
+            let snap = guard.clone();
+            drop(guard);
+            emit_update_status(state, &snap);
+            return Err(msg);
+        }
+    };
 
     let total_bytes = resp.content_length().or(artifact.size).unwrap_or(0);
     let tmp_dir = std::env::temp_dir().join("gravityhub_update_stage");

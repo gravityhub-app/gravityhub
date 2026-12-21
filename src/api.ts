@@ -452,7 +452,7 @@ function buildPreviewSnapshot(): DashboardSnapshot {
       next_trigger_at: now + 780,
       next_target_email: 'sam.wu@example.dev',
     },
-    app_version: '0.4.1',
+    app_version: '0.4.2',
     update_status: buildPreviewUpdateStatus(),
     agy_cli: {
       installed: true,
@@ -515,7 +515,7 @@ function buildPreviewUpdateStatus(): UpdateStatus {
   const now = Math.floor(Date.now() / 1000);
   if (mode === 'available') {
     return {
-      current_version: '0.4.1',
+      current_version: '0.4.2',
       platform_key: 'windows-x86_64',
       state: 'available',
       has_update: true,
@@ -540,13 +540,13 @@ function buildPreviewUpdateStatus(): UpdateStatus {
     };
   }
   return {
-    current_version: '0.4.1',
+    current_version: '0.4.2',
     platform_key: 'windows-x86_64',
     state: 'up_to_date',
     has_update: false,
-    latest_version: '0.4.1',
+    latest_version: '0.4.2',
     published_at: '2026-12-21',
-    release_title: 'GravityHub v0.4.1',
+    release_title: 'GravityHub v0.4.2',
     release_notes: PREVIEW_CHANGELOG[0].notes,
     current_notes: PREVIEW_CHANGELOG,
     download_url: null,
@@ -556,7 +556,7 @@ function buildPreviewUpdateStatus(): UpdateStatus {
     total_bytes: 0,
     progress_pct: 0,
     last_checked_at: now - 60,
-    message: '当前已是最新版本 v0.4.1',
+    message: '当前已是最新版本 v0.4.2',
     error: null,
   };
 }

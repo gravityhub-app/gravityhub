@@ -27,14 +27,66 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use tower_http::cors::CorsLayer;
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct CloudRelayStateFile {
+    #[serde(default)]
+    seen_peers: HashMap<String, i64>,
+    #[serde(default)]
+    last_upload_sig: HashMap<String, String>,
+    #[serde(default)]
+    last_upload_at: HashMap<String, i64>,
+    #[serde(default)]
+    idle_watermark: HashMap<String, (i64, String)>,
+}
+
+fn cloud_relay_state_path() -> std::path::PathBuf {
+    crate::paths::gravityhub_dir().join("cloud_relay_state.json")
+}
+
+fn load_cloud_relay_state() -> CloudRelayStateFile {
+    let p = cloud_relay_state_path();
+    std::fs::read_to_string(p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn persist_cloud_relay_state() {
+    let state = CloudRelayStateFile {
+        seen_peers: CLOUD_SEEN_PEERS.lock().map(|g| g.clone()).unwrap_or_default(),
+        last_upload_sig: CLOUD_LAST_UPLOAD_SIG
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default(),
+        last_upload_at: CLOUD_LAST_UPLOAD_AT
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default(),
+        idle_watermark: CLOUD_IDLE_WATERMARK
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default(),
+    };
+    if let Ok(body) = serde_json::to_string_pretty(&state) {
+        let p = cloud_relay_state_path();
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = p.with_extension("json.tmp");
+        if std::fs::write(&tmp, body).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
+    }
+}
+
 static CLOUD_SEEN_PEERS: Lazy<Mutex<HashMap<String, i64>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+    Lazy::new(|| Mutex::new(load_cloud_relay_state().seen_peers));
 static CLOUD_LAST_UPLOAD_SIG: Lazy<Mutex<HashMap<String, String>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+    Lazy::new(|| Mutex::new(load_cloud_relay_state().last_upload_sig));
 static CLOUD_IDLE_WATERMARK: Lazy<Mutex<HashMap<String, (i64, String)>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+    Lazy::new(|| Mutex::new(load_cloud_relay_state().idle_watermark));
 static CLOUD_LAST_UPLOAD_AT: Lazy<Mutex<HashMap<String, i64>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+    Lazy::new(|| Mutex::new(load_cloud_relay_state().last_upload_at));
 static CLOUD_SYNC_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
 
 const CLOUD_IDLE_POLL_INTERVAL_SECS: i64 = 1800;
@@ -769,17 +821,22 @@ pub async fn run_cloud_relay_sync(
             let _ = vault::save_vault(&guard);
         }
 
+        let mut usage_merge_ok = true;
         if cfg.sync_usage && !snap.usage.events.is_empty() {
             let remote_usage = snap.usage;
-            if let Ok(Ok((chg, _))) =
-                tokio::task::spawn_blocking(move || usage_tracker::merge_usage_sync_bundle(&remote_usage))
-                    .await
+            match tokio::task::spawn_blocking(move || usage_tracker::merge_usage_sync_bundle(&remote_usage))
+                .await
             {
-                merged_events += chg;
+                Ok(Ok((chg, _))) => {
+                    merged_events += chg;
+                }
+                _ => {
+                    usage_merge_ok = false;
+                }
             }
         }
 
-        if dev.updated_at > 0 {
+        if usage_merge_ok && dev.updated_at > 0 {
             if let Ok(mut seen) = CLOUD_SEEN_PEERS.lock() {
                 seen.insert(peer_cache_key, dev.updated_at);
             }
@@ -888,6 +945,7 @@ pub async fn run_cloud_relay_sync(
             (now, format!("{acc_sig}|{}|{}", quick_wm.0, quick_wm.1)),
         );
     }
+    persist_cloud_relay_state();
 
     let peer_note = if skipped_unchanged_peers > 0 {
         format!("发现 {synced_peers} 台关联设备（{skipped_unchanged_peers} 台无更新跳过下载）")

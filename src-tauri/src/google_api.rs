@@ -1149,6 +1149,37 @@ async fn mild_serial_step_pause() {
 
 const METADATA_CACHE_TTL_SECS: i64 = 6 * 3600;
 
+static LAST_METADATA_FETCH_AT: once_cell::sync::Lazy<
+    std::sync::Mutex<std::collections::HashMap<String, (i64, i64)>>,
+> = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn get_last_metadata_ts(email: &str) -> (Option<i64>, Option<i64>) {
+    let key = email.trim().to_lowercase();
+    let Ok(map) = LAST_METADATA_FETCH_AT.lock() else {
+        return (None, None);
+    };
+    match map.get(&key).copied() {
+        Some((la, cov)) => (
+            if la > 0 { Some(la) } else { None },
+            if cov > 0 { Some(cov) } else { None },
+        ),
+        None => (None, None),
+    }
+}
+
+fn mark_metadata_fetched(email: &str, load_assist_ts: Option<i64>, coverage_ts: Option<i64>) {
+    let key = email.trim().to_lowercase();
+    if let Ok(mut map) = LAST_METADATA_FETCH_AT.lock() {
+        let entry = map.entry(key).or_insert((0, 0));
+        if let Some(ts) = load_assist_ts {
+            entry.0 = ts;
+        }
+        if let Some(ts) = coverage_ts {
+            entry.1 = ts;
+        }
+    }
+}
+
 fn should_fetch_load_code_assist(
     force_full_metadata: bool,
     cached_project: Option<&str>,
@@ -1220,7 +1251,7 @@ async fn fetch_account_quota_from_base(
     };
 
     let now = Utc::now().timestamp();
-    let prev_updated_at = acc.quota.as_ref().map(|q| q.updated_at);
+    let (last_la_ts, last_cov_ts) = get_last_metadata_ts(&acc.email);
     let prev_model_count = acc.quota.as_ref().map(|q| q.model_count).unwrap_or(0);
     let prev_has_families = acc
         .quota
@@ -1276,7 +1307,7 @@ async fn fetch_account_quota_from_base(
     let need_load_assist = should_fetch_load_code_assist(
         force_full_metadata,
         cached_project.as_deref(),
-        prev_updated_at,
+        last_la_ts,
         now,
     );
 
@@ -1330,6 +1361,7 @@ async fn fetch_account_quota_from_base(
                     return Err(format!("查询配额失败 ({status_code} VALIDATION_REQUIRED)"));
                 }
                 TosProbeOutcome::Ok => {
+                    mark_metadata_fetched(&acc.email, Some(now), None);
                     if let Ok(v) = serde_json::from_str::<Value>(&text) {
                         parse_load_assist(
                             &v,
@@ -1460,28 +1492,32 @@ async fn fetch_account_quota_from_base(
         }
     }
 
-    // Step 3 (serial): fetchAvailableModels only when forced, degraded to free-tier, or metadata cache > 6h old.
+    // Step 3 (serial): fetchAvailableModels only when forced, degraded to free-tier, or real metadata TTL > 6h old.
     let need_coverage = should_fetch_model_coverage(
         force_full_metadata,
         degraded_from_403,
         summary_val.is_some(),
         prev_model_count,
         prev_has_families,
-        prev_updated_at,
+        last_cov_ts,
         now,
     );
     let coverage: ModelCoverageResult = if need_coverage {
         if made_cloud_call {
             mild_serial_step_pause().await;
         }
-        fetch_account_model_coverage_from_base(
+        let cov = fetch_account_model_coverage_from_base(
             client,
             base_url,
             &token,
             &project_str,
             raw_user_tier.as_deref(),
+            acc,
+            now,
         )
-        .await
+        .await?;
+        mark_metadata_fetched(&acc.email, None, Some(now));
+        cov
     } else {
         ModelCoverageResult {
             model_count: 0,
@@ -1933,14 +1969,16 @@ fn parse_model_coverage_from_root(root: &Value) -> ModelCoverageResult {
 
 /// Dynamically query `v1internal:fetchAvailableModels` for this account to measure real model coverage
 /// (total visible models, recommended models, deduplicated dynamic model families, and free-tier fallback quotas).
-/// Only retries without `entitlement.userTier` on HTTP 400/403 (never double-fires on 429/5xx/network errors).
+/// Propagates HTTP 429/503 (with `Retry-After`) and 403 `TOS_VIOLATION`/`VALIDATION_REQUIRED` instead of masking errors.
 async fn fetch_account_model_coverage_from_base(
     client: &Client,
     base_url: &str,
     token: &str,
     project: &str,
     user_tier: Option<&str>,
-) -> ModelCoverageResult {
+    acc: &mut AccountRecord,
+    now: i64,
+) -> Result<ModelCoverageResult, String> {
     let ua = get_cloudcode_user_agent();
     let mut root_val: Option<Value> = None;
     let mut allow_fallback = user_tier.is_none();
@@ -1950,39 +1988,107 @@ async fn fetch_account_model_coverage_from_base(
             "project": project,
             "entitlement": { "userTier": t }
         });
-        if let Ok(resp) = client
+        let resp = client
             .post(format!("{base_url}/v1internal:fetchAvailableModels"))
             .bearer_auth(token)
             .header("User-Agent", ua)
             .json(&req_payload)
             .send()
             .await
-        {
-            let status = resp.status().as_u16();
-            if resp.status().is_success() {
-                root_val = resp.json::<Value>().await.ok();
-            } else if status == 400 || status == 403 {
+            .map_err(|e| format!("查询可用模型网络失败: {e}"))?;
+        let status = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let text = resp.text().await.unwrap_or_default();
+        if (200..300).contains(&status) {
+            root_val = serde_json::from_str::<Value>(&text).ok();
+        } else if status == 429 || status == 503 {
+            return Err(match retry_after {
+                Some(ra) => format!("查询可用模型被限流 (HTTP {status}, Retry-After: {ra})"),
+                None => format!("查询可用模型被限流或服务繁忙 (HTTP {status})"),
+            });
+        } else {
+            match classify_tos_probe_response(status, &text) {
+                TosProbeOutcome::TosViolation { url } => {
+                    acc.tos_checked_at = Some(now);
+                    acc.tos_status = "tos_violation".to_string();
+                    acc.tos_reason = Some("Google 服务条款违规封禁 (TOS_VIOLATION)".to_string());
+                    if url.is_some() {
+                        acc.appeal_url = url;
+                    }
+                    return Err(format!("查询可用模型失败 ({status} TOS_VIOLATION)"));
+                }
+                TosProbeOutcome::ValidationRequired { url } => {
+                    acc.tos_checked_at = Some(now);
+                    acc.tos_status = "validation_required".to_string();
+                    acc.tos_reason = Some("需要完成 Google 账号身份验证".to_string());
+                    if url.is_some() {
+                        acc.appeal_url = url;
+                    }
+                    return Err(format!("查询可用模型失败 ({status} VALIDATION_REQUIRED)"));
+                }
+                _ => {}
+            }
+            if status == 400 {
                 allow_fallback = true;
             }
         }
     }
 
     if root_val.is_none() && allow_fallback {
-        if let Ok(resp) = client
+        let resp = client
             .post(format!("{base_url}/v1internal:fetchAvailableModels"))
             .bearer_auth(token)
             .header("User-Agent", ua)
             .json(&json!({ "project": project }))
             .send()
             .await
-        {
-            if resp.status().is_success() {
-                root_val = resp.json::<Value>().await.ok();
+            .map_err(|e| format!("查询可用模型网络失败: {e}"))?;
+        let status = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let text = resp.text().await.unwrap_or_default();
+        if (200..300).contains(&status) {
+            root_val = serde_json::from_str::<Value>(&text).ok();
+        } else if status == 429 || status == 503 {
+            return Err(match retry_after {
+                Some(ra) => format!("查询可用模型被限流 (HTTP {status}, Retry-After: {ra})"),
+                None => format!("查询可用模型被限流或服务繁忙 (HTTP {status})"),
+            });
+        } else {
+            match classify_tos_probe_response(status, &text) {
+                TosProbeOutcome::TosViolation { url } => {
+                    acc.tos_checked_at = Some(now);
+                    acc.tos_status = "tos_violation".to_string();
+                    acc.tos_reason = Some("Google 服务条款违规封禁 (TOS_VIOLATION)".to_string());
+                    if url.is_some() {
+                        acc.appeal_url = url;
+                    }
+                    return Err(format!("查询可用模型失败 ({status} TOS_VIOLATION)"));
+                }
+                TosProbeOutcome::ValidationRequired { url } => {
+                    acc.tos_checked_at = Some(now);
+                    acc.tos_status = "validation_required".to_string();
+                    acc.tos_reason = Some("需要完成 Google 账号身份验证".to_string());
+                    if url.is_some() {
+                        acc.appeal_url = url;
+                    }
+                    return Err(format!("查询可用模型失败 ({status} VALIDATION_REQUIRED)"));
+                }
+                _ => {}
             }
         }
     }
 
-    match root_val {
+    Ok(match root_val {
         Some(ref root) => parse_model_coverage_from_root(root),
         None => ModelCoverageResult {
             model_count: 0,
@@ -1992,7 +2098,7 @@ async fn fetch_account_model_coverage_from_base(
             fallback_seven_day: None,
             fallback_claude: None,
         },
-    }
+    })
 }
 
 pub(crate) fn parse_google_403_tos_info(body: &str) -> (bool, Option<String>, Option<String>) {
@@ -2956,6 +3062,9 @@ mod tests {
             proxy_url: None,
             added_at: now - 1000,
         };
+
+        // Pre-seed real metadata fetch timestamps so steady-state test expects 1 POST only.
+        mark_metadata_fetched("cached@example.com", Some(now - 60), Some(now - 60));
 
         let base = format!("http://{addr}");
         let snap = fetch_account_quota_from_base(&client, &mut acc, &base, false)

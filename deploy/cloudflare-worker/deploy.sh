@@ -34,7 +34,7 @@ database_id = "$DB_ID"
 migrations_dir = "migrations"
 
 [triggers]
-crons = ["*/30 * * * *"]
+crons = ["0 */2 * * *"]
 EOF
 
 echo "[4/5] Applying D1 schema migration..."

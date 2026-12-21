@@ -193,7 +193,6 @@ async fn add_account_manual(
     )
     .await?;
     let verified_email = rec.email.clone();
-    let needs_quota_followup = rec.quota.is_none() && rec.is_schedulable();
     let tier = rec
         .quota
         .as_ref()
@@ -204,13 +203,6 @@ async fn add_account_manual(
         vault::clear_deleted_tombstone(&mut guard, &rec.email);
         vault::upsert_account(&mut guard, rec);
         vault::save_vault(&guard)?;
-    }
-    if needs_quota_followup {
-        let st = state.inner().clone();
-        let only_email = verified_email.clone();
-        tauri::async_runtime::spawn(async move {
-            daemon::run_silent_tos_and_quota_check_for_emails(st, vec![only_email]).await;
-        });
     }
     Ok(format!("已验证并保存账号 {verified_email} ({tier})"))
 }
@@ -366,7 +358,10 @@ async fn get_batch_action_links(
 
 #[tauri::command]
 async fn probe_all_tos(state: State<'_, Arc<SharedState>>) -> Result<String, String> {
-    let (checked, _err_cnt, skipped) =
+    if state.full_quota_refresh_lock.try_lock().is_err() {
+        return Ok("已有配额或状态体检任务正在运行，请稍候完成后再试".to_string());
+    }
+    let (checked, err_cnt, skipped) =
         daemon::refresh_all_quotas_fast(state.inner().clone(), false).await;
     let banned = {
         let guard = state.vault.lock().await;
@@ -383,11 +378,11 @@ async fn probe_all_tos(state: State<'_, Arc<SharedState>>) -> Result<String, Str
     };
     if skipped > 0 {
         Ok(format!(
-            "只读状态体检完成：已校验 {checked} 个，跳过 {skipped} 个（缓存新鲜/退避/待验证），异常 {banned} 个（如需单号深度探测请点该账号「复核」）"
+            "只读状态体检完成：成功 {checked} 个，失败 {err_cnt} 个，跳过 {skipped} 个（缓存新鲜/退避/待验证），异常 {banned} 个"
         ))
     } else {
         Ok(format!(
-            "只读状态体检完成：已校验 {checked} 个，异常 {banned} 个（如需单号深度探测请点该账号「复核」）"
+            "只读状态体检完成：成功 {checked} 个，失败 {err_cnt} 个，异常 {banned} 个"
         ))
     }
 }
@@ -656,19 +651,11 @@ async fn complete_oauth_callback_url(
 ) -> Result<String, String> {
     let rec = oauth_login::complete_oauth_from_callback_url(&callback_url).await?;
     let email = rec.email.clone();
-    let needs_quota_followup = rec.quota.is_none() && rec.is_schedulable();
     {
         let mut guard = state.vault.lock().await;
         vault::clear_deleted_tombstone(&mut guard, &rec.email);
         vault::upsert_account(&mut guard, rec);
         vault::save_vault(&guard)?;
-    }
-    if needs_quota_followup {
-        let st = state.inner().clone();
-        let only_email = email.clone();
-        tauri::async_runtime::spawn(async move {
-            daemon::run_silent_tos_and_quota_check_for_emails(st, vec![only_email]).await;
-        });
     }
     Ok(format!("已通过回调链接完成授权并保存账号 {email}"))
 }
@@ -703,19 +690,11 @@ async fn delete_standalone_totp(id: String) -> Result<(), String> {
 async fn oauth_login_account(state: State<'_, Arc<SharedState>>) -> Result<String, String> {
     let rec = oauth_login::login_google_account_via_browser().await?;
     let email = rec.email.clone();
-    let needs_quota_followup = rec.quota.is_none() && rec.is_schedulable();
     {
         let mut guard = state.vault.lock().await;
         vault::clear_deleted_tombstone(&mut guard, &rec.email);
         vault::upsert_account(&mut guard, rec);
         vault::save_vault(&guard)?;
-    }
-    if needs_quota_followup {
-        let st = state.inner().clone();
-        let only_email = email.clone();
-        tauri::async_runtime::spawn(async move {
-            daemon::run_silent_tos_and_quota_check_for_emails(st, vec![only_email]).await;
-        });
     }
     Ok(format!("已通过浏览器授权登录并保存账号 {email}"))
 }

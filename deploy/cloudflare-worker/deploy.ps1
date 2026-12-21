@@ -55,7 +55,7 @@ database_id = "$dbId"
 migrations_dir = "migrations"
 
 [triggers]
-crons = ["*/30 * * * *"]
+crons = ["0 */2 * * *"]
 "@
 [IO.File]::WriteAllText((Join-Path $PSScriptRoot "wrangler.local.toml"), $cfg, [Text.UTF8Encoding]::new($false))
 

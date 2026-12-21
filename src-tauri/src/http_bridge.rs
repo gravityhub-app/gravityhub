@@ -1627,9 +1627,11 @@ async fn api_family_board(
     }
     let refresh = q.get("refresh").map(|v| v == "1" || v == "true").unwrap_or(false);
     if !refresh {
-        if let Some(cached) = crate::family_sync::get_cached_board_for_profile(gid, mid) {
-            return (StatusCode::OK, Json(json!({ "ok": true, "board": cached })));
-        }
+        let cached = crate::family_sync::get_cached_board_for_profile(gid, mid);
+        return (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "board": cached, "cached": cached.is_some() })),
+        );
     }
     match crate::family_sync::sync_group_now_for_profile(&state, gid, mid).await {
         Ok(board) => (StatusCode::OK, Json(json!({ "ok": true, "board": board }))),

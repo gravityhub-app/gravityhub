@@ -359,61 +359,67 @@ async fn run_primary_keyring_guard_tick(
                 return;
             }
             // Stamp cooldown BEFORE any Google OAuth call so failures never spin in a 4s loop.
+            let Some(_flight) = try_acquire_account_quota_flight(state, &acc.email) else {
+                return;
+            };
             state.last_keyring_heal_at.store(now, Ordering::Relaxed);
             let Ok(client) = crate::google_api::build_http_client_for_account(&acc) else {
                 record_quota_attempt_outcome(state, &acc.email, false, now).await;
                 return;
             };
-            let Ok(access_token) = crate::google_api::ensure_access_token_for_credential(&client, &mut acc).await
-            else {
-                record_quota_attempt_outcome(state, &acc.email, false, now).await;
-                return;
-            };
-            record_quota_attempt_outcome(state, &acc.email, true, now).await;
-            let payload = crate::credential::build_antigravity_oauth_payload(&acc, &access_token);
-            let write_res = tokio::task::spawn_blocking(move || {
-                crate::credential::write_primary_credential(&payload)
-            })
-            .await
-            .unwrap_or_else(|e| Err(format!("写回主凭据线程失败: {e}")));
+            match crate::google_api::ensure_access_token_for_credential(&client, &mut acc).await {
+                Ok(tok) => {
+                    record_quota_attempt_outcome(state, &acc.email, true, now).await;
+                    let payload = crate::credential::build_antigravity_oauth_payload(&acc, &tok);
+                    let write_res = tokio::task::spawn_blocking(move || {
+                        crate::credential::write_primary_credential(&payload)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("写回主凭据线程失败: {e}")));
 
-            if write_res.is_ok() {
-                {
-                    let mut v = state.vault.lock().await;
-                    vault::upsert_account(&mut v, acc.clone());
-                    let _ = vault::save_vault(&v);
+                    if write_res.is_ok() {
+                        {
+                            let mut v = state.vault.lock().await;
+                            vault::upsert_account(&mut v, acc.clone());
+                            let _ = vault::save_vault(&v);
+                        }
+                        let tier = acc
+                            .quota
+                            .as_ref()
+                            .map(|q| q.plan_tier.clone())
+                            .unwrap_or_default();
+                        let from_em = polluted_email.clone();
+                        let to_em = expected_email.clone();
+                        let reason = format!(
+                            "检测到外部进程（如旧 agy CLI）将共享凭据 gemini:antigravity 改写为 {polluted_email}，防反写守卫已静默还原为期望主号 {expected_email}（未重启主窗）"
+                        );
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = usage_tracker::record_switch_event(
+                                "primary",
+                                &from_em,
+                                &to_em,
+                                "keyring_guard_heal",
+                                &tier,
+                                None,
+                                None,
+                                true,
+                                "ok",
+                                &reason,
+                            );
+                        })
+                        .await;
+                        *state.last_sync_event.lock().await = Some(format!(
+                            "{} 防反写守卫已自动拦回共享凭据污染 ({} -> {})，主窗不受影响",
+                            chrono::Local::now().format("%H:%M:%S"),
+                            polluted_email,
+                            expected_email
+                        ));
+                    }
                 }
-                let tier = acc
-                    .quota
-                    .as_ref()
-                    .map(|q| q.plan_tier.clone())
-                    .unwrap_or_default();
-                let from_em = polluted_email.clone();
-                let to_em = expected_email.clone();
-                let reason = format!(
-                    "检测到外部进程（如旧 agy CLI）将共享凭据 gemini:antigravity 改写为 {polluted_email}，防反写守卫已静默还原为期望主号 {expected_email}（未重启主窗）"
-                );
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = usage_tracker::record_switch_event(
-                        "primary",
-                        &from_em,
-                        &to_em,
-                        "keyring_guard_heal",
-                        &tier,
-                        None,
-                        None,
-                        true,
-                        "ok",
-                        &reason,
-                    );
-                })
-                .await;
-                *state.last_sync_event.lock().await = Some(format!(
-                    "{} 防反写守卫已自动拦回共享凭据污染 ({} -> {})，主窗不受影响",
-                    chrono::Local::now().format("%H:%M:%S"),
-                    polluted_email,
-                    expected_email
-                ));
+                Err(err) => {
+                    record_quota_attempt_outcome_with_err(state, &acc.email, false, Some(&err), now)
+                        .await;
+                }
             }
         }
     }
@@ -1026,10 +1032,27 @@ pub(crate) async fn stagger_delay_ms(min_ms: u64, max_ms: u64) {
     tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
 }
 
+fn parse_retry_after_secs(err: &str) -> Option<i64> {
+    let idx = err.find("Retry-After:")?;
+    let rest = err[idx + "Retry-After:".len()..].trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<i64>().ok().filter(|&v| v > 0)
+}
+
 pub(crate) async fn record_quota_attempt_outcome(
     state: &Arc<SharedState>,
     email: &str,
     succeeded: bool,
+    now: i64,
+) {
+    record_quota_attempt_outcome_with_err(state, email, succeeded, None, now).await;
+}
+
+pub(crate) async fn record_quota_attempt_outcome_with_err(
+    state: &Arc<SharedState>,
+    email: &str,
+    succeeded: bool,
+    err_msg: Option<&str>,
     now: i64,
 ) {
     let key = email.trim().to_lowercase();
@@ -1038,8 +1061,12 @@ pub(crate) async fn record_quota_attempt_outcome(
         map.remove(&key);
     } else {
         let next_cnt = map.get(&key).map(|(c, _)| c.saturating_add(1)).unwrap_or(1);
-        let delay = compute_failure_backoff_secs(next_cnt);
-        map.insert(key, (next_cnt, now + delay));
+        let curve_delay = compute_failure_backoff_secs(next_cnt);
+        let retry_after = err_msg
+            .and_then(parse_retry_after_secs)
+            .map(|s| s.clamp(60, 86400))
+            .unwrap_or(0);
+        map.insert(key, (next_cnt, now + curve_delay.max(retry_after)));
     }
 }
 
@@ -1143,14 +1170,16 @@ async fn refresh_overdue_reset_accounts(
         let prev_checked = acc.tos_checked_at;
         let prev_tok = acc.access_token.clone();
         let prev_scope = acc.has_aicode_scope;
-        let ok = match crate::google_api::build_http_client_for_account(&acc) {
-            Ok(client) => crate::google_api::fetch_account_quota(&client, &mut acc)
-                .await
-                .is_ok(),
-            Err(_) => false,
+        let (ok, err_opt) = match crate::google_api::build_http_client_for_account(&acc) {
+            Ok(client) => match crate::google_api::fetch_account_quota(&client, &mut acc).await {
+                Ok(_) => (true, None),
+                Err(e) => (false, Some(e)),
+            },
+            Err(e) => (false, Some(e)),
         };
         let attempt_now = Utc::now().timestamp();
-        record_quota_attempt_outcome(&state, &acc.email, ok, attempt_now).await;
+        record_quota_attempt_outcome_with_err(&state, &acc.email, ok, err_opt.as_deref(), attempt_now)
+            .await;
         let dirty = ok
             || account_metadata_mutated(
                 &prev_status,
@@ -1307,14 +1336,16 @@ let gw_enabled = false;
         let prev_checked = acc.tos_checked_at;
         let prev_tok = acc.access_token.clone();
         let prev_scope = acc.has_aicode_scope;
-        let ok = match crate::google_api::build_http_client_for_account(&acc) {
-            Ok(client) => crate::google_api::fetch_account_quota(&client, &mut acc)
-                .await
-                .is_ok(),
-            Err(_) => false,
+        let (ok, err_opt) = match crate::google_api::build_http_client_for_account(&acc) {
+            Ok(client) => match crate::google_api::fetch_account_quota(&client, &mut acc).await {
+                Ok(_) => (true, None),
+                Err(e) => (false, Some(e)),
+            },
+            Err(e) => (false, Some(e)),
         };
         let attempt_now = Utc::now().timestamp();
-        record_quota_attempt_outcome(&state, &acc.email, ok, attempt_now).await;
+        record_quota_attempt_outcome_with_err(&state, &acc.email, ok, err_opt.as_deref(), attempt_now)
+            .await;
         let dirty = ok
             || account_metadata_mutated(
                 &prev_status,
@@ -1558,14 +1589,16 @@ pub async fn refresh_all_quotas_fast(
         let prev_checked = acc.tos_checked_at;
         let prev_tok = acc.access_token.clone();
         let prev_scope = acc.has_aicode_scope;
-        let ok = match crate::google_api::build_http_client_for_account(&acc) {
-            Ok(client) => crate::google_api::fetch_account_quota(&client, &mut acc)
-                .await
-                .is_ok(),
-            Err(_) => false,
+        let (ok, err_opt) = match crate::google_api::build_http_client_for_account(&acc) {
+            Ok(client) => match crate::google_api::fetch_account_quota(&client, &mut acc).await {
+                Ok(_) => (true, None),
+                Err(e) => (false, Some(e)),
+            },
+            Err(e) => (false, Some(e)),
         };
         let attempt_now = Utc::now().timestamp();
-        record_quota_attempt_outcome(&state, &acc.email, ok, attempt_now).await;
+        record_quota_attempt_outcome_with_err(&state, &acc.email, ok, err_opt.as_deref(), attempt_now)
+            .await;
         let dirty = ok
             || account_metadata_mutated(
                 &prev_status,
@@ -1689,7 +1722,14 @@ pub async fn recheck_single_account(
             }
         }
         Err(e) => {
-            record_quota_attempt_outcome(state, &acc.email, false, Utc::now().timestamp()).await;
+            record_quota_attempt_outcome_with_err(
+                state,
+                &acc.email,
+                false,
+                Some(&e),
+                Utc::now().timestamp(),
+            )
+            .await;
             match acc.tos_status.as_str() {
                 "validation_required" => {
                     let text = if acc.appeal_url.is_some() {
@@ -3746,5 +3786,14 @@ mod tests {
         assert!(try_acquire_account_quota_flight(&state, "alice@example.com").is_none());
         drop(g1);
         assert!(try_acquire_account_quota_flight(&state, "alice@example.com").is_some());
+    }
+
+    #[test]
+    fn test_parse_retry_after_secs() {
+        assert_eq!(
+            parse_retry_after_secs("查询配额被限流 (HTTP 429, Retry-After: 120)"),
+            Some(120)
+        );
+        assert_eq!(parse_retry_after_secs("HTTP 429 no header"), None);
     }
 }

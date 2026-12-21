@@ -736,9 +736,7 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
                         setShowOnboarding(false);
                         setActiveProfileKey(pk);
                         if (g.role !== 'manager') setSubTab('board');
-                        void loadCachedBoard(g.group_id, g.member_id, true).then((has) => {
-                          if (!has) void syncActiveBoard(g.group_id, g.member_id, true);
-                        });
+                        void loadCachedBoard(g.group_id, g.member_id, true);
                       }}
                     >
                       {g.group_name} ({idSuffix})

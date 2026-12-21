@@ -1296,13 +1296,28 @@ pub async fn sync_group_now_for_profile(
     sync_group_internal(state, group_id, Some(&target_mid), true).await
 }
 
+fn update_profile_on_disk<F>(group_id: &str, member_id: &str, mut f: F)
+where
+    F: FnMut(&mut FamilyGroupProfile),
+{
+    let mut latest = load_family_config();
+    if let Some(p) = latest
+        .groups
+        .iter_mut()
+        .find(|g| g.group_id == group_id && g.member_id == member_id)
+    {
+        f(p);
+        let _ = save_family_config(&latest);
+    }
+}
+
 async fn sync_group_internal(
     state: &Arc<SharedState>,
     group_id: &str,
     member_id: Option<&str>,
     manual: bool,
 ) -> Result<Value, String> {
-    let mut cfg = load_family_config();
+    let cfg = load_family_config();
     let idx = find_profile_index(&cfg.groups, group_id, member_id)
         .ok_or_else(|| "未找到该家庭组配置".to_string())?;
     let profile = cfg.groups[idx].clone();
@@ -1383,14 +1398,16 @@ async fn sync_group_internal(
             if let Ok(mut w) = LAST_REPORTED_BUCKETS.write() {
                 record_reported_buckets_in_cache(&mut w, &cache_key, now, is_full, &sent_marks);
             }
-            if let Some(al) = rep.get("alignment") {
-                if let Some(st) = al.get("status").and_then(|v| v.as_str()) {
-                    cfg.groups[idx].align_status = st.to_string();
-                }
-                if let Some(lb) = al.get("label").and_then(|v| v.as_str()) {
-                    cfg.groups[idx].align_label = lb.to_string();
-                }
-            }
+            let align_st = rep
+                .get("alignment")
+                .and_then(|a| a.get("status"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let align_lb = rep
+                .get("alignment")
+                .and_then(|a| a.get("label"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             if let Some(ls) = rep.get("lock_state") {
                 let mut lf = LOCK_CACHE.read().ok().map(|g| g.clone()).unwrap_or_default();
                 let locked_pools: Vec<String> = ls
@@ -1422,9 +1439,17 @@ async fn sync_group_internal(
                 );
                 save_lock_state(&lf);
             }
-            cfg.groups[idx].last_sync_at = Some(now);
-            cfg.groups[idx].last_error = None;
-            let _ = save_family_config(&cfg);
+            // Reload fresh config and update only this profile so removed profiles are never resurrected.
+            update_profile_on_disk(&profile.group_id, &profile.member_id, |p| {
+                if let Some(ref st) = align_st {
+                    p.align_status = st.clone();
+                }
+                if let Some(ref lb) = align_lb {
+                    p.align_label = lb.clone();
+                }
+                p.last_sync_at = Some(now);
+                p.last_error = None;
+            });
             rep.get("board").filter(|v| v.is_object()).cloned()
         }
         Err(err) => {
@@ -1434,8 +1459,9 @@ async fn sync_group_internal(
                     g.backoff_until = compute_limit_backoff_until(now);
                 }
             }
-            cfg.groups[idx].last_error = Some(err.clone());
-            let _ = save_family_config(&cfg);
+            update_profile_on_disk(&profile.group_id, &profile.member_id, |p| {
+                p.last_error = Some(err.clone());
+            });
             return Err(err);
         }
     };
@@ -1456,9 +1482,10 @@ async fn sync_group_internal(
         },
     };
     if let Some(g_name) = board.pointer("/group/name").and_then(|v| v.as_str()) {
-        if !g_name.is_empty() && cfg.groups[idx].group_name != g_name {
-            cfg.groups[idx].group_name = g_name.to_string();
-            let _ = save_family_config(&cfg);
+        if !g_name.is_empty() && profile.group_name != g_name {
+            update_profile_on_disk(&profile.group_id, &profile.member_id, |p| {
+                p.group_name = g_name.to_string();
+            });
         }
     }
     if let Ok(mut gm) = GROUP_SYNC_GUARDS.write() {
