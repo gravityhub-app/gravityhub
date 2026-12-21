@@ -67,7 +67,7 @@ pub enum Command {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FamilyAction {
     State,
-    Board { group: Option<String> },
+    Board { group: Option<String>, member: Option<String> },
     Sync,
 }
 
@@ -826,7 +826,7 @@ fn parse_raw_api_args(rest: &[String]) -> Result<Command, String> {
 fn parse_family_args(rest: &[String]) -> Result<Command, String> {
     if rest.is_empty() {
         return Ok(Command::Family {
-            action: FamilyAction::Board { group: None },
+            action: FamilyAction::Board { group: None, member: None },
         });
     }
     match rest[0].to_lowercase().as_str() {
@@ -835,8 +835,9 @@ fn parse_family_args(rest: &[String]) -> Result<Command, String> {
         }),
         "board" => {
             let group = find_flag_value(&rest[1..], "--group");
+            let member = find_flag_value(&rest[1..], "--member");
             Ok(Command::Family {
-                action: FamilyAction::Board { group },
+                action: FamilyAction::Board { group, member },
             })
         }
         "sync" if rest.len() == 1 => Ok(Command::Family {
@@ -844,10 +845,15 @@ fn parse_family_args(rest: &[String]) -> Result<Command, String> {
         }),
         "sync" => {
             let group = find_flag_value(&rest[1..], "--group").unwrap_or_default();
+            let member = find_flag_value(&rest[1..], "--member");
+            let mut body = json!({ "group_id": group });
+            if let Some(mid) = member {
+                body["member_id"] = json!(mid);
+            }
             Ok(Command::HttpCall {
                 method: HttpMethod::Post,
                 path: "/api/family/sync".to_string(),
-                body: Some(json!({ "group_id": group })),
+                body: Some(body),
                 out_file: None,
                 raw_field: None,
                 redact: true,
@@ -952,11 +958,16 @@ fn parse_family_args(rest: &[String]) -> Result<Command, String> {
             })
         }
         "remove" => {
-            let group_id = rest.get(1).ok_or_else(|| "Usage: ghub family remove <group_id>".to_string())?;
+            let group_id = rest.get(1).ok_or_else(|| "Usage: ghub family remove <group_id> [--member <member_id>]".to_string())?;
+            let member = find_flag_value(&rest[2..], "--member");
+            let mut body = json!({ "group_id": group_id.trim() });
+            if let Some(mid) = member {
+                body["member_id"] = json!(mid);
+            }
             Ok(Command::HttpCall {
                 method: HttpMethod::Post,
                 path: "/api/family/group/remove".to_string(),
-                body: Some(json!({ "group_id": group_id.trim() })),
+                body: Some(body),
                 out_file: None,
                 raw_field: None,
                 redact: true,
@@ -964,9 +975,14 @@ fn parse_family_args(rest: &[String]) -> Result<Command, String> {
         }
         "report-preview" => {
             let group_id = find_flag_value(&rest[1..], "--group").ok_or_else(|| "Missing --group".to_string())?;
+            let member = find_flag_value(&rest[1..], "--member");
+            let mut path = format!("/api/family/report-preview?group_id={}", url_encode_cli(&group_id));
+            if let Some(mid) = member {
+                path.push_str(&format!("&member_id={}", url_encode_cli(&mid)));
+            }
             Ok(Command::HttpCall {
                 method: HttpMethod::Get,
-                path: format!("/api/family/report-preview?group_id={}", url_encode_cli(&group_id)),
+                path,
                 body: None,
                 out_file: None,
                 raw_field: None,
@@ -1483,18 +1499,28 @@ async fn run_command(opts: GlobalOpts, cmd: Command) -> Result<(), String> {
                     }
                 }
             }
-            FamilyAction::Board { group } => {
-                let gid = match group {
-                    Some(g) => g,
+            FamilyAction::Board { group, member } => {
+                let (gid, mid_opt) = match group {
+                    Some(g) => (g, member),
                     None => {
                         let st = get_json(&client, base, "/api/family/state").await?;
-                        match st["groups"]
-                            .as_array()
-                            .and_then(|arr| arr.first())
-                            .and_then(|g| g["group_id"].as_str())
-                        {
-                            Some(id) if !id.trim().is_empty() => id.to_string(),
-                            _ => {
+                        match st["groups"].as_array().and_then(|arr| arr.first()) {
+                            Some(first) => {
+                                let id = first["group_id"].as_str().unwrap_or("").trim().to_string();
+                                if id.is_empty() {
+                                    if opts.json_output {
+                                        emit_json(&json!({ "ok": true, "board": null, "groups": [] }));
+                                    } else {
+                                        println!("No family group configured yet.");
+                                    }
+                                    return Ok(());
+                                }
+                                let m = member.or_else(|| {
+                                    first["member_id"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                                });
+                                (id, m)
+                            }
+                            None => {
                                 if opts.json_output {
                                     emit_json(&json!({ "ok": true, "board": null, "groups": [] }));
                                 } else {
@@ -1505,7 +1531,11 @@ async fn run_command(opts: GlobalOpts, cmd: Command) -> Result<(), String> {
                         }
                     }
                 };
-                let res = get_json(&client, base, &format!("/api/family/board?group_id={gid}")).await?;
+                let mut url_path = format!("/api/family/board?group_id={}", url_encode_cli(&gid));
+                if let Some(mid) = mid_opt.as_deref().filter(|s| !s.trim().is_empty()) {
+                    url_path.push_str(&format!("&member_id={}", url_encode_cli(mid)));
+                }
+                let res = get_json(&client, base, &url_path).await?;
                 if opts.json_output {
                     emit_json(&res);
                 } else {
@@ -1764,7 +1794,20 @@ mod tests {
             fb_cmd,
             Command::Family {
                 action: FamilyAction::Board {
-                    group: Some("grp-123".to_string())
+                    group: Some("grp-123".to_string()),
+                    member: None,
+                }
+            }
+        );
+
+        let (_, fbm_cmd) = parse_cli_args(&svec(&["family", "board", "--group", "grp-123", "--member", "mem-9"]))
+            .expect("family board with group and member");
+        assert_eq!(
+            fbm_cmd,
+            Command::Family {
+                action: FamilyAction::Board {
+                    group: Some("grp-123".to_string()),
+                    member: Some("mem-9".to_string()),
                 }
             }
         );
@@ -1791,6 +1834,8 @@ mod tests {
         assert!(parse_cli_args(&svec(&["cli", "shared-server", "on"])).is_ok());
         assert!(parse_cli_args(&svec(&["totp", "code", "alex@example.dev"])).is_ok());
         assert!(parse_cli_args(&svec(&["family", "member", "--group", "g1", "--member", "m1", "--body", "{\"gemini_share_pct\":30}"])).is_ok());
+        assert!(parse_cli_args(&svec(&["family", "remove", "g1", "--member", "m1"])).is_ok());
+        assert!(parse_cli_args(&svec(&["family", "report-preview", "--group", "g1", "--member", "m1"])).is_ok());
         assert!(parse_cli_args(&svec(&["settings", "get"])).is_ok());
         assert!(parse_cli_args(&svec(&["warmup", "status"])).is_ok());
         assert!(parse_cli_args(&svec(&["update", "check"])).is_ok());

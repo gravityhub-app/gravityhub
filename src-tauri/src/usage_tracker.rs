@@ -4421,6 +4421,7 @@ mod tests {
             access_token: None,
             id_token: None,
             expiry: None,
+            has_aicode_scope: None,
             project_id: None,
             label: None,
             source: "manual".to_string(),

@@ -822,10 +822,62 @@ pub async fn test_proxy_connectivity(proxy_url: Option<&str>) -> ProxyTestResult
     }
 }
 
+pub const SCOPE_OUTDATED_REASON: &str =
+    "缺少 aicode 授权权限，切入新版客户端会自动退出登录，需重新 OAuth 登录补齐";
+
+#[derive(Debug, Clone)]
+pub struct RefreshedOAuthToken {
+    pub access_token: String,
+    pub expiry: String,
+    pub id_token: Option<String>,
+    pub has_aicode_scope: Option<bool>,
+}
+
+pub fn scope_contains_aicode(scope_str: &str) -> bool {
+    scope_str
+        .split_whitespace()
+        .any(|s| s == crate::models::REQUIRED_AICODE_SCOPE)
+}
+
+pub fn parse_aicode_scope_from_token_json(body: &Value) -> Option<bool> {
+    body.get("scope")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(scope_contains_aicode)
+}
+
+pub fn apply_aicode_scope_status(acc: &mut AccountRecord, has_aicode: Option<bool>) {
+    match has_aicode {
+        Some(true) => {
+            acc.has_aicode_scope = Some(true);
+            if acc.tos_status == "scope_outdated" {
+                acc.tos_status = "ok".to_string();
+                acc.tos_reason = None;
+                acc.appeal_url = None;
+                acc.tos_checked_at = Some(Utc::now().timestamp());
+            }
+        }
+        Some(false) => {
+            acc.has_aicode_scope = Some(false);
+            if !matches!(
+                acc.tos_status.as_str(),
+                "tos_violation" | "suspended" | "validation_required" | "auth_expired"
+            ) {
+                acc.tos_status = "scope_outdated".to_string();
+                acc.tos_reason = Some(SCOPE_OUTDATED_REASON.to_string());
+                acc.appeal_url = None;
+                acc.tos_checked_at = Some(Utc::now().timestamp());
+            }
+        }
+        None => {}
+    }
+}
+
 pub async fn refresh_access_token(
     client: &Client,
     refresh_token: &str,
-) -> Result<(String, String, Option<String>), String> {
+) -> Result<RefreshedOAuthToken, String> {
     let (client_id, client_secret) = resolve_oauth_client_credentials()?;
 
     let resp = client
@@ -865,6 +917,7 @@ pub async fn refresh_access_token(
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
+    let has_aicode_scope = parse_aicode_scope_from_token_json(&body);
     let expires_in = body
         .get("expires_in")
         .and_then(|v| v.as_i64())
@@ -872,7 +925,12 @@ pub async fn refresh_access_token(
     let expiry = (Utc::now() + Duration::seconds(expires_in.saturating_sub(30).max(60)))
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
-    Ok((access_token, expiry, id_token))
+    Ok(RefreshedOAuthToken {
+        access_token,
+        expiry,
+        id_token,
+        has_aicode_scope,
+    })
 }
 
 pub async fn fetch_userinfo_email(client: &Client, access_token: &str) -> Result<String, String> {
@@ -922,7 +980,7 @@ async fn ensure_access_token_inner(
         .as_deref()
         .map(|s| !s.is_empty())
         .unwrap_or(false);
-    if !require_id_token || has_id {
+    if (!require_id_token || has_id) && acc.has_aicode_scope.is_some() {
         if let (Some(tok), Some(exp)) = (&acc.access_token, &acc.expiry) {
             if !tok.is_empty() {
                 if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(exp) {
@@ -934,12 +992,14 @@ async fn ensure_access_token_inner(
             }
         }
     }
-    let (tok, exp, id_tok) = refresh_access_token(client, &acc.refresh_token).await?;
-    acc.access_token = Some(tok.clone());
-    if let Some(it) = id_tok {
+    let refreshed = refresh_access_token(client, &acc.refresh_token).await?;
+    let tok = refreshed.access_token.clone();
+    acc.access_token = Some(refreshed.access_token);
+    if let Some(it) = refreshed.id_token {
         acc.id_token = Some(it);
     }
-    acc.expiry = Some(exp);
+    acc.expiry = Some(refreshed.expiry);
+    apply_aicode_scope_status(acc, refreshed.has_aicode_scope);
     Ok(tok)
 }
 
@@ -1952,6 +2012,55 @@ pub(crate) fn classify_tos_probe_response(status_code: u16, body: &str) -> TosPr
     TosProbeOutcome::Unresolved(status_code)
 }
 
+fn summarize_google_error_body(body: &str) -> String {
+    if let Ok(val) = serde_json::from_str::<Value>(body) {
+        let err_obj = val.get("error").unwrap_or(&val);
+        let status = err_obj
+            .get("status")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let reasons: Vec<&str> = err_obj
+            .get("details")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|d| d.get("reason").and_then(|r| r.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let message = err_obj
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(st) = status {
+            parts.push(st.to_string());
+        }
+        if !reasons.is_empty() {
+            parts.push(format!("reasons=[{}]", reasons.join(", ")));
+        }
+        if let Some(msg) = message {
+            let truncated: String = msg.chars().take(240).collect();
+            parts.push(truncated);
+        }
+        if !parts.is_empty() {
+            return parts.join(" | ");
+        }
+    }
+    let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let truncated: String = flat.chars().take(240).collect();
+    if truncated.is_empty() {
+        "empty response".to_string()
+    } else {
+        truncated
+    }
+}
+
 /// Real TOS / Validation probe using official Antigravity UA and minimal 1-token request.
 pub async fn probe_account_tos(
     client: &Client,
@@ -2037,6 +2146,12 @@ pub async fn probe_account_tos(
         match classify_tos_probe_response(status.as_u16(), &text) {
             TosProbeOutcome::Ok => {
                 acc.tos_checked_at = Some(now);
+                if acc.has_aicode_scope == Some(false) {
+                    acc.tos_status = "scope_outdated".to_string();
+                    acc.tos_reason = Some(SCOPE_OUTDATED_REASON.to_string());
+                    acc.appeal_url = None;
+                    return Ok("scope_outdated".to_string());
+                }
                 acc.tos_status = "ok".to_string();
                 acc.tos_reason = None;
                 acc.appeal_url = None;
@@ -2062,7 +2177,8 @@ pub async fn probe_account_tos(
             }
             TosProbeOutcome::RetryNextModel => continue,
             TosProbeOutcome::Unresolved(code) => {
-                return Err(format!("TOS 探测返回未识别状态 (HTTP {code})"));
+                let detail = summarize_google_error_body(&text);
+                return Err(format!("TOS 探测返回未识别状态 (HTTP {code}): {detail}"));
             }
         }
     }
@@ -2543,6 +2659,7 @@ mod tests {
             access_token: Some("ya29.cached-token-ok".to_string()),
             id_token: None,
             expiry: Some(future_exp),
+            has_aicode_scope: Some(true),
             project_id: None,
             source: "test".to_string(),
             disabled: false,
@@ -2679,5 +2796,76 @@ mod tests {
             .unwrap();
         assert_eq!(body_e, "direct-ok");
         assert_eq!(hits_direct.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_aicode_scope_parsing_and_status_transitions() {
+        assert!(scope_contains_aicode(
+            "openid email https://www.googleapis.com/auth/aicode https://www.googleapis.com/auth/cloud-platform"
+        ));
+        assert!(!scope_contains_aicode(
+            "openid email https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/aicode_other"
+        ));
+        assert_eq!(
+            parse_aicode_scope_from_token_json(&json!({ "scope": "openid email" })),
+            Some(false)
+        );
+        assert_eq!(
+            parse_aicode_scope_from_token_json(&json!({
+                "scope": "openid https://www.googleapis.com/auth/aicode"
+            })),
+            Some(true)
+        );
+        assert_eq!(parse_aicode_scope_from_token_json(&json!({})), None);
+
+        let mut acc = AccountRecord {
+            email: "legacy@example.com".to_string(),
+            refresh_token: "1//rt".to_string(),
+            access_token: None,
+            id_token: None,
+            expiry: None,
+            has_aicode_scope: None,
+            project_id: None,
+            label: None,
+            source: "paste".to_string(),
+            disabled: false,
+            tos_status: "ok".to_string(),
+            tos_reason: None,
+            appeal_url: None,
+            tos_checked_at: None,
+            quota: None,
+            totp_secret: None,
+            backup_codes: None,
+            proxy_url: None,
+            added_at: 0,
+        };
+        apply_aicode_scope_status(&mut acc, Some(false));
+        assert_eq!(acc.has_aicode_scope, Some(false));
+        assert_eq!(acc.tos_status, "scope_outdated");
+        assert!(acc.is_restricted_tos());
+        assert!(!acc.is_schedulable());
+
+        // Re-auth with full scope revives account
+        apply_aicode_scope_status(&mut acc, Some(true));
+        assert_eq!(acc.has_aicode_scope, Some(true));
+        assert_eq!(acc.tos_status, "ok");
+        assert!(acc.tos_reason.is_none());
+        assert!(acc.is_schedulable());
+
+        // Missing scope must NOT overwrite tos_violation / validation_required / auth_expired
+        for preserved in ["tos_violation", "validation_required", "auth_expired"] {
+            acc.tos_status = preserved.to_string();
+            acc.has_aicode_scope = None;
+            apply_aicode_scope_status(&mut acc, Some(false));
+            assert_eq!(acc.tos_status, preserved);
+            assert_eq!(acc.has_aicode_scope, Some(false));
+        }
+
+        // None scope must not alter existing state
+        acc.tos_status = "ok".to_string();
+        acc.has_aicode_scope = Some(true);
+        apply_aicode_scope_status(&mut acc, None);
+        assert_eq!(acc.tos_status, "ok");
+        assert_eq!(acc.has_aicode_scope, Some(true));
     }
 }

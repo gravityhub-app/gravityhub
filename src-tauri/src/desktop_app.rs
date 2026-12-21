@@ -56,6 +56,7 @@ fn build_account_views(
                 tos_reason: a.tos_reason.clone(),
                 appeal_url: a.appeal_url.clone(),
                 tos_checked_at: a.tos_checked_at,
+                has_aicode_scope: a.has_aicode_scope,
                 quota: a.quota.clone(),
                 has_totp: a
                     .totp_secret
@@ -344,7 +345,11 @@ async fn probe_all_tos(state: State<'_, Arc<SharedState>>) -> Result<String, Str
     let mut banned = 0usize;
     let mut checked = 0usize;
     for (idx, acc) in accounts.iter_mut().enumerate() {
-        if acc.disabled || acc.tos_status == "auth_expired" || acc.tos_status == "tos_violation" {
+        if acc.disabled
+            || acc.tos_status == "auth_expired"
+            || acc.tos_status == "scope_outdated"
+            || acc.tos_status == "tos_violation"
+        {
             continue;
         }
         if idx > 0 {
@@ -359,6 +364,7 @@ async fn probe_all_tos(state: State<'_, Arc<SharedState>>) -> Result<String, Str
         if acc.tos_status == "tos_violation"
             || acc.tos_status == "validation_required"
             || acc.tos_status == "auth_expired"
+            || acc.tos_status == "scope_outdated"
         {
             banned += 1;
         }
@@ -454,6 +460,13 @@ async fn switch_slot_account(
             out
         }
         Err(e) => {
+            if acc.tos_status == "scope_outdated" || acc.has_aicode_scope == Some(false) {
+                let mut guard = state.vault.lock().await;
+                vault::upsert_account(&mut guard, acc);
+                let _ = vault::save_vault(&guard);
+                drop(guard);
+                crate::runtime::emit_event(state.inner(), "instances-changed", ());
+            }
             let s_slot = slot_id.clone();
             let s_from = from_email.clone();
             let s_to = em.clone();
@@ -524,7 +537,19 @@ async fn launch_slot_window(
             .cloned()
             .ok_or_else(|| format!("账号库中未找到 {em}"))?
     };
-    let msg = instances::launch_new_slot(&mut acc, exe_override.as_deref()).await?;
+    let msg = match instances::launch_new_slot(&mut acc, exe_override.as_deref()).await {
+        Ok(m) => m,
+        Err(e) => {
+            if acc.tos_status == "scope_outdated" || acc.has_aicode_scope == Some(false) {
+                let mut guard = state.vault.lock().await;
+                vault::upsert_account(&mut guard, acc);
+                let _ = vault::save_vault(&guard);
+                drop(guard);
+                crate::runtime::emit_event(state.inner(), "instances-changed", ());
+            }
+            return Err(e);
+        }
+    };
     {
         let mut guard = state.vault.lock().await;
         vault::upsert_account(&mut guard, acc);
@@ -1329,7 +1354,12 @@ async fn get_family_state(state: State<'_, Arc<SharedState>>) -> Result<serde_js
             v
         })
         .collect();
-    let agent_prompt = family_sync::build_agent_config_prompt(bridge_port, cfg.groups.first());
+    let primary_group = cfg
+        .groups
+        .iter()
+        .find(|g| g.role == "manager")
+        .or_else(|| cfg.groups.first());
+    let agent_prompt = family_sync::build_agent_config_prompt(bridge_port, primary_group);
     let badges = family_sync::get_account_family_badges();
     Ok(serde_json::json!({
         "ok": true,
@@ -1352,7 +1382,7 @@ async fn create_family_group(
     input: family_sync::CreateFamilyGroupInput,
 ) -> Result<serde_json::Value, String> {
     let p = family_sync::create_family_group(state.inner(), input).await?;
-    Ok(serde_json::json!({ "ok": true, "group_id": p.group_id, "group_name": p.group_name, "role": p.role }))
+    Ok(serde_json::json!({ "ok": true, "group_id": p.group_id, "member_id": p.member_id, "group_name": p.group_name, "role": p.role }))
 }
 
 #[tauri::command]
@@ -1370,33 +1400,36 @@ async fn join_family_group(
     input: family_sync::JoinFamilyGroupInput,
 ) -> Result<serde_json::Value, String> {
     let p = family_sync::join_family_group(state.inner(), input).await?;
-    Ok(serde_json::json!({ "ok": true, "group_id": p.group_id, "group_name": p.group_name, "role": p.role }))
+    Ok(serde_json::json!({ "ok": true, "group_id": p.group_id, "member_id": p.member_id, "group_name": p.group_name, "role": p.role }))
 }
 
 #[tauri::command]
 async fn sync_family_group(
     state: State<'_, Arc<SharedState>>,
     group_id: String,
+    member_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    family_sync::sync_group_now(state.inner(), &group_id).await
+    family_sync::sync_group_now_for_profile(state.inner(), &group_id, member_id.as_deref()).await
 }
 
 #[tauri::command]
-async fn get_family_board_cached(group_id: String) -> Option<serde_json::Value> {
-    family_sync::get_cached_board(&group_id)
+async fn get_family_board_cached(
+    group_id: String,
+    member_id: Option<String>,
+) -> Option<serde_json::Value> {
+    family_sync::get_cached_board_for_profile(&group_id, member_id.as_deref())
 }
 
 #[tauri::command]
 async fn get_family_report_preview(
     state: State<'_, Arc<SharedState>>,
     group_id: String,
+    member_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let cfg = family_sync::load_family_config();
-    let profile = cfg
-        .groups
-        .iter()
-        .find(|g| g.group_id == group_id)
+    let idx = family_sync::find_profile_index(&cfg.groups, &group_id, member_id.as_deref())
         .ok_or_else(|| "家庭组不存在".to_string())?;
+    let profile = &cfg.groups[idx];
     family_sync::build_report_payload(state.inner(), &cfg, profile).await
 }
 
@@ -1448,8 +1481,11 @@ async fn update_family_member(
 }
 
 #[tauri::command]
-async fn remove_family_group_local(group_id: String) -> Result<bool, String> {
-    family_sync::remove_local_group(&group_id)?;
+async fn remove_family_group_local(
+    group_id: String,
+    member_id: Option<String>,
+) -> Result<bool, String> {
+    family_sync::remove_local_group_profile(&group_id, member_id.as_deref())?;
     Ok(true)
 }
 

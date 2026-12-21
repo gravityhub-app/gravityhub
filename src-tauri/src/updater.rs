@@ -31,6 +31,16 @@ pub fn current_platform_key() -> String {
 pub fn builtin_changelog() -> Vec<ReleaseChangelogEntry> {
     vec![
         ReleaseChangelogEntry {
+            version: "0.3.9".to_string(),
+            published_at: "2026-12-21".to_string(),
+            title: "Same-Group Multi-Identity Coexistence for Family Groups".to_string(),
+            notes: vec![
+                "Upgraded local Family Group identity keying from `group_id` to `(group_id, member_id)` so a single app can bind both a manager account and member accounts of the same family group without overwriting manager permissions".to_string(),
+                "Added pre-join guard blocking one-time invite consumption if the selected email is already bound as manager of that group, demoted already-bound accounts in invite auto-matching, and treated co-hosted sibling accounts as verified instead of flagging `other_account`".to_string(),
+                "Isolated board cache, incremental bucket watermarks, rate budgets, and local removal per `(group_id, member_id)`; manager actions always use the manager token, and manual sync updates sibling identities together".to_string(),
+            ],
+        },
+        ReleaseChangelogEntry {
             version: "0.3.8".to_string(),
             published_at: "2026-12-19".to_string(),
             title: "Fix Antigravity CLI Account Switching & 10x Faster Manual Quota Refresh".to_string(),

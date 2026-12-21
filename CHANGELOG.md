@@ -2,6 +2,13 @@
 
 All notable changes to GravityHub will be documented in this file.
 
+## [0.3.9] - 2026-12-21
+
+### Added & Fixed
+- **Same-Group Multi-Identity Coexistence**: Switched local Family Group indexing, incremental bucket caches, rate budgets, board caches, and removal from bare `group_id` to `(group_id, member_id)`. A single app can now host a group's manager identity alongside member identities on the same machine so every account reports accurately without blackhole loss.
+- **Manager Protection & Smart Matching**: Blocked consuming one-time invites when the selected email is already bound as manager of the same group, demoted already-bound emails during invite preview matching, kept manager-only actions strictly on the manager token, and treated co-hosted sibling accounts as `verified` instead of `other_account`.
+- **UI & CLI Parity**: Added identity-scoped tab labels (`role · display_name`), co-hosted identity count badge, identity-scoped removal button, automatic `board` tab reset when switching to a member identity, and optional `--member <member_id>` support in `ghub family` commands.
+
 ## [0.3.8] - 2026-12-19
 
 ### Fixed & Improved

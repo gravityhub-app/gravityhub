@@ -549,9 +549,75 @@ fn parse_rfc3339_ts(raw: Option<&str>) -> Option<i64> {
         .map(|d| d.timestamp())
 }
 
+pub fn profile_cache_key(group_id: &str, member_id: &str) -> String {
+    let gid = group_id.trim();
+    let mid = member_id.trim();
+    if mid.is_empty() {
+        gid.to_string()
+    } else {
+        format!("{gid}:{mid}")
+    }
+}
+
+pub fn find_profile_index(
+    groups: &[FamilyGroupProfile],
+    group_id: &str,
+    member_id: Option<&str>,
+) -> Option<usize> {
+    let gid = group_id.trim();
+    if let Some(mid) = member_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(idx) = groups
+            .iter()
+            .position(|g| g.group_id == gid && g.member_id == mid)
+        {
+            return Some(idx);
+        }
+    }
+    groups
+        .iter()
+        .position(|g| g.group_id == gid && g.role == "manager")
+        .or_else(|| groups.iter().position(|g| g.group_id == gid))
+}
+
+fn find_manager_profile<'a>(
+    groups: &'a [FamilyGroupProfile],
+    group_id: &str,
+) -> Option<&'a FamilyGroupProfile> {
+    let gid = group_id.trim();
+    groups
+        .iter()
+        .find(|g| g.group_id == gid && g.role == "manager")
+        .or_else(|| groups.iter().find(|g| g.group_id == gid))
+}
+
 pub fn decode_and_match_invite(
     invite_code: &str,
     accounts: &[AccountRecord],
+) -> Result<DecodedInvitePreview, String> {
+    let cfg = load_family_config();
+    let gid_hint: Option<String> = invite_code
+        .trim()
+        .strip_prefix("GHFAM1.")
+        .and_then(|b64| URL_SAFE_NO_PAD.decode(b64).ok())
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+        .and_then(|v| v.get("g").and_then(|x| x.as_str()).map(|s| s.to_string()));
+    let existing: std::collections::HashSet<String> = gid_hint
+        .map(|gid| {
+            cfg.groups
+                .iter()
+                .filter(|g| g.group_id == gid)
+                .map(|g| g.bound_email.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    decode_and_match_invite_with_existing(invite_code, accounts, &existing)
+}
+
+pub fn decode_and_match_invite_with_existing(
+    invite_code: &str,
+    accounts: &[AccountRecord],
+    existing_bound_emails_in_group: &std::collections::HashSet<String>,
 ) -> Result<DecodedInvitePreview, String> {
     let trimmed = invite_code.trim();
     let b64 = trimmed
@@ -640,8 +706,15 @@ pub fn decode_and_match_invite(
             _ => None,
         };
 
+        let is_already_bound =
+            existing_bound_emails_in_group.contains(&acc.email.trim().to_lowercase());
         let (score, reason) = if !expected_email_hash.is_empty() && eh == expected_email_hash {
             (100, "精确命中管理员预填邮箱指纹".to_string())
+        } else if is_already_bound {
+            (
+                1,
+                "该账号已绑定在本家庭组，如需同组多身份请选择其他成员账号".to_string(),
+            )
         } else if let Some(d) = diff.filter(|&d| d <= 600) {
             let tier_match = !plan_tier.is_empty()
                 && acc_tier
@@ -785,11 +858,12 @@ async fn build_report_payload_inner(
     .await
     .map_err(|e| format!("聚合小时桶失败: {e}"))??;
 
+    let cache_key = profile_cache_key(&profile.group_id, &profile.member_id);
     let (buckets, is_full) = {
         let guard = LAST_REPORTED_BUCKETS
             .read()
             .map_err(|_| "读取家庭组增量缓存失败".to_string())?;
-        filter_incremental_buckets_against_cache(&guard, &profile.group_id, now, incremental, all_buckets)
+        filter_incremental_buckets_against_cache(&guard, &cache_key, now, incremental, all_buckets)
     };
     let sent_marks: Vec<(i64, String, BucketWatermark)> = buckets
         .iter()
@@ -813,7 +887,18 @@ async fn build_report_payload_inner(
     };
 
     let bound_norm = profile.bound_email.trim().to_lowercase();
-    let active_state = if running_emails.is_empty() || running_emails.iter().any(|e| e == &bound_norm) {
+    let sibling_emails_in_group: Vec<String> = cfg
+        .groups
+        .iter()
+        .filter(|g| g.enabled && g.group_id == profile.group_id)
+        .map(|g| g.bound_email.trim().to_lowercase())
+        .filter(|e| !e.is_empty())
+        .collect();
+    let active_state = if running_emails.is_empty()
+        || running_emails
+            .iter()
+            .any(|e| e == &bound_norm || sibling_emails_in_group.iter().any(|s| s == e))
+    {
         "verified"
     } else {
         "other_account"
@@ -1040,11 +1125,13 @@ pub async fn create_family_group(
         align_label: "管理员主池基准".to_string(),
     };
 
-    cfg.groups.retain(|g| g.group_id != group_id);
+    let mid = profile.member_id.clone();
+    cfg.groups
+        .retain(|g| !(g.group_id == group_id && g.member_id == mid));
     cfg.groups.push(profile.clone());
     save_family_config(&cfg)?;
 
-    let _ = sync_group_now(state, &group_id).await;
+    let _ = sync_group_now_for_profile(state, &group_id, Some(&mid)).await;
     Ok(profile)
 }
 
@@ -1072,6 +1159,17 @@ pub async fn join_family_group(
     }
 
     let mut cfg = load_family_config();
+    // Block consuming a one-time invite if the selected account is already bound as manager of this group.
+    if cfg.groups.iter().any(|g| {
+        g.group_id == preview.group_id
+            && g.bound_email.eq_ignore_ascii_case(&bound_email)
+            && g.role == "manager"
+    }) {
+        return Err(
+            "当前账号已作为该家庭组管理员绑定在本机，无需重复用邀请码加入（如需添加同组其他成员账号，请在下方选择对应的成员 Google 账号）"
+                .to_string(),
+        );
+    }
     let display_name = input
         .display_name
         .as_deref()
@@ -1136,41 +1234,70 @@ pub async fn join_family_group(
         align_label: "待同步共享池校验".to_string(),
     };
 
-    cfg.groups.retain(|g| g.group_id != preview.group_id);
+    let mid = profile.member_id.clone();
+    cfg.groups.retain(|g| {
+        !(g.group_id == preview.group_id
+            && (g.member_id == mid
+                || (g.role != "manager"
+                    && g.bound_email.eq_ignore_ascii_case(&profile.bound_email))))
+    });
     cfg.groups.push(profile.clone());
     save_family_config(&cfg)?;
 
-    let _ = sync_group_now(state, &preview.group_id).await;
+    let _ = sync_group_now_for_profile(state, &preview.group_id, Some(&mid)).await;
     Ok(profile)
 }
 
 pub async fn sync_group_now(state: &Arc<SharedState>, group_id: &str) -> Result<Value, String> {
-    sync_group_internal(state, group_id, true).await
+    sync_group_now_for_profile(state, group_id, None).await
+}
+
+pub async fn sync_group_now_for_profile(
+    state: &Arc<SharedState>,
+    group_id: &str,
+    member_id: Option<&str>,
+) -> Result<Value, String> {
+    let cfg = load_family_config();
+    let target_idx = find_profile_index(&cfg.groups, group_id, member_id)
+        .ok_or_else(|| "未找到该家庭组配置".to_string())?;
+    let target_mid = cfg.groups[target_idx].member_id.clone();
+
+    // Also best-effort sync sibling local identities in the same group (each protected by 30s cooldown)
+    // so a single manual sync reflects all co-hosted member usage immediately.
+    let sibling_mids: Vec<String> = cfg
+        .groups
+        .iter()
+        .filter(|g| g.enabled && g.group_id == group_id && g.member_id != target_mid)
+        .map(|g| g.member_id.clone())
+        .collect();
+    for smid in sibling_mids {
+        let _ = sync_group_internal(state, group_id, Some(&smid), true).await;
+    }
+    sync_group_internal(state, group_id, Some(&target_mid), true).await
 }
 
 async fn sync_group_internal(
     state: &Arc<SharedState>,
     group_id: &str,
+    member_id: Option<&str>,
     manual: bool,
 ) -> Result<Value, String> {
     let mut cfg = load_family_config();
-    let idx = cfg
-        .groups
-        .iter()
-        .position(|g| g.group_id == group_id)
+    let idx = find_profile_index(&cfg.groups, group_id, member_id)
         .ok_or_else(|| "未找到该家庭组配置".to_string())?;
     let profile = cfg.groups[idx].clone();
+    let cache_key = profile_cache_key(&profile.group_id, &profile.member_id);
     let now_pre = Utc::now().timestamp();
 
     if manual {
         let in_manual_cooldown = GROUP_SYNC_GUARDS
             .read()
             .ok()
-            .and_then(|m| m.get(group_id).cloned())
+            .and_then(|m| m.get(&cache_key).cloned())
             .map(|g| g.last_manual_sync_at > 0 && now_pre - g.last_manual_sync_at < MANUAL_SYNC_COOLDOWN_SECS)
             .unwrap_or(false);
         if in_manual_cooldown {
-            if let Some(cached) = get_cached_board(group_id) {
+            if let Some(cached) = get_cached_board_for_profile(&profile.group_id, Some(&profile.member_id)) {
                 return Ok(cached);
             }
         }
@@ -1185,18 +1312,18 @@ async fn sync_group_internal(
         let should_run = {
             let gm = GROUP_SYNC_GUARDS.read().ok();
             let bm = SYNC_BUDGET_CACHE.read().ok();
-            let guard = gm.as_ref().and_then(|m| m.get(group_id));
-            let hist = bm.as_ref().and_then(|m| m.get(group_id).map(|v| v.as_slice()));
+            let guard = gm.as_ref().and_then(|m| m.get(&cache_key));
+            let hist = bm.as_ref().and_then(|m| m.get(&cache_key).map(|v| v.as_slice()));
             decide_background_sync(now_pre, guard, hist, &payload_sig, has_dirty_buckets)
         };
         if !should_run {
-            if let Some(cached) = get_cached_board(group_id) {
+            if let Some(cached) = get_cached_board_for_profile(&profile.group_id, Some(&profile.member_id)) {
                 return Ok(cached);
             }
             return Err("后台处于低频保活或限额退避窗口，已跳过远端请求".to_string());
         }
         if let Ok(mut bm) = SYNC_BUDGET_CACHE.write() {
-            record_sync_budget_timestamp(&mut bm, group_id, now_pre);
+            record_sync_budget_timestamp(&mut bm, &cache_key, now_pre);
             save_sync_budget_to_disk(&bm);
         }
     }
@@ -1214,7 +1341,7 @@ async fn sync_group_internal(
     let inline_board: Option<Value> = match report_res {
         Ok(rep) => {
             if let Ok(mut w) = LAST_REPORTED_BUCKETS.write() {
-                record_reported_buckets_in_cache(&mut w, &profile.group_id, now, is_full, &sent_marks);
+                record_reported_buckets_in_cache(&mut w, &cache_key, now, is_full, &sent_marks);
             }
             if let Some(al) = rep.get("alignment") {
                 if let Some(st) = al.get("status").and_then(|v| v.as_str()) {
@@ -1263,7 +1390,7 @@ async fn sync_group_internal(
         Err(err) => {
             if is_rate_limit_error(&err) {
                 if let Ok(mut gm) = GROUP_SYNC_GUARDS.write() {
-                    let g = gm.entry(group_id.to_string()).or_default();
+                    let g = gm.entry(cache_key.clone()).or_default();
                     g.backoff_until = compute_limit_backoff_until(now);
                 }
             }
@@ -1280,7 +1407,7 @@ async fn sync_group_internal(
             Err(err) => {
                 if is_rate_limit_error(&err) {
                     if let Ok(mut gm) = GROUP_SYNC_GUARDS.write() {
-                        let g = gm.entry(group_id.to_string()).or_default();
+                        let g = gm.entry(cache_key.clone()).or_default();
                         g.backoff_until = compute_limit_backoff_until(now);
                     }
                 }
@@ -1295,7 +1422,7 @@ async fn sync_group_internal(
         }
     }
     if let Ok(mut gm) = GROUP_SYNC_GUARDS.write() {
-        let g = gm.entry(group_id.to_string()).or_default();
+        let g = gm.entry(cache_key.clone()).or_default();
         g.last_payload_sig = payload_sig;
         g.last_sync_at = now;
         g.backoff_until = 0;
@@ -1304,13 +1431,13 @@ async fn sync_group_internal(
         }
     }
     if let Ok(mut w) = BOARD_CACHE.write() {
-        w.insert(group_id.to_string(), board.clone());
+        w.insert(cache_key.clone(), board.clone());
         save_board_cache_to_disk(&w);
     }
     crate::runtime::emit_event(
         state,
         "family-board-updated",
-        json!({ "group_id": group_id, "board": board }),
+        json!({ "group_id": profile.group_id, "member_id": profile.member_id, "board": board }),
     );
     Ok(board)
 }
@@ -1318,20 +1445,43 @@ async fn sync_group_internal(
 pub async fn sync_all_family_groups(state: &Arc<SharedState>) {
     let cfg = load_family_config();
     for g in cfg.groups.into_iter().filter(|g| g.enabled) {
-        let _ = sync_group_internal(state, &g.group_id, false).await;
+        let _ = sync_group_internal(state, &g.group_id, Some(&g.member_id), false).await;
     }
 }
 
 pub fn get_cached_board(group_id: &str) -> Option<Value> {
-    if let Some(v) = BOARD_CACHE.read().ok().and_then(|m| m.get(group_id).cloned()) {
-        return Some(v);
+    get_cached_board_for_profile(group_id, None)
+}
+
+pub fn get_cached_board_for_profile(group_id: &str, member_id: Option<&str>) -> Option<Value> {
+    let cfg = load_family_config();
+    let resolved_mid = member_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            find_profile_index(&cfg.groups, group_id, None)
+                .map(|i| cfg.groups[i].member_id.clone())
+        });
+    let keys: Vec<String> = match resolved_mid {
+        Some(ref mid) if !mid.is_empty() => vec![profile_cache_key(group_id, mid), group_id.trim().to_string()],
+        _ => vec![group_id.trim().to_string()],
+    };
+    if let Ok(map) = BOARD_CACHE.read() {
+        for k in &keys {
+            if let Some(v) = map.get(k).cloned() {
+                return Some(v);
+            }
+        }
     }
     let disk = load_board_cache_from_disk();
-    if let Some(v) = disk.get(group_id).cloned() {
-        if let Ok(mut w) = BOARD_CACHE.write() {
-            w.insert(group_id.to_string(), v.clone());
+    for k in &keys {
+        if let Some(v) = disk.get(k).cloned() {
+            if let Ok(mut w) = BOARD_CACHE.write() {
+                w.insert(k.clone(), v.clone());
+            }
+            return Some(v);
         }
-        return Some(v);
     }
     None
 }
@@ -1346,10 +1496,7 @@ pub async fn create_member_invite(
     public_endpoint_override: Option<&str>,
 ) -> Result<Value, String> {
     let cfg = load_family_config();
-    let profile = cfg
-        .groups
-        .iter()
-        .find(|g| g.group_id == group_id)
+    let profile = find_manager_profile(&cfg.groups, group_id)
         .ok_or_else(|| "家庭组不存在".to_string())?;
     let expected_email_hash = expected_email
         .map(hash_email_sha256)
@@ -1376,10 +1523,7 @@ pub async fn create_member_invite(
 
 pub async fn update_group_rules(group_id: &str, patch: &Value) -> Result<Value, String> {
     let cfg = load_family_config();
-    let profile = cfg
-        .groups
-        .iter()
-        .find(|g| g.group_id == group_id)
+    let profile = find_manager_profile(&cfg.groups, group_id)
         .ok_or_else(|| "家庭组不存在".to_string())?;
     patch_family_json(
         &profile.endpoint,
@@ -1392,10 +1536,7 @@ pub async fn update_group_rules(group_id: &str, patch: &Value) -> Result<Value, 
 
 pub async fn test_group_webhook(group_id: &str, webhook_url: Option<&str>) -> Result<Value, String> {
     let cfg = load_family_config();
-    let profile = cfg
-        .groups
-        .iter()
-        .find(|g| g.group_id == group_id)
+    let profile = find_manager_profile(&cfg.groups, group_id)
         .ok_or_else(|| "家庭组不存在".to_string())?;
     let body = json!({ "webhook_url": webhook_url.unwrap_or("") });
     post_family_json(
@@ -1414,10 +1555,7 @@ pub async fn update_group_member(
     patch: &Value,
 ) -> Result<Value, String> {
     let cfg = load_family_config();
-    let profile = cfg
-        .groups
-        .iter()
-        .find(|g| g.group_id == group_id)
+    let profile = find_manager_profile(&cfg.groups, group_id)
         .ok_or_else(|| "家庭组不存在".to_string())?;
     patch_family_json(
         &profile.endpoint,
@@ -1429,11 +1567,77 @@ pub async fn update_group_member(
 }
 
 pub fn remove_local_group(group_id: &str) -> Result<(), String> {
+    remove_local_group_profile(group_id, None)
+}
+
+pub fn remove_local_group_profile(group_id: &str, member_id: Option<&str>) -> Result<(), String> {
     let mut cfg = load_family_config();
-    cfg.groups.retain(|g| g.group_id != group_id);
+    let mid_opt = member_id.map(str::trim).filter(|s| !s.is_empty());
+    let mut removed_keys: Vec<String> = Vec::new();
+    let mut removed_hashes: Vec<String> = Vec::new();
+    cfg.groups.retain(|g| {
+        let should_remove = match mid_opt {
+            Some(mid) => g.group_id == group_id && g.member_id == mid,
+            None => g.group_id == group_id,
+        };
+        if should_remove {
+            removed_keys.push(profile_cache_key(&g.group_id, &g.member_id));
+            if mid_opt.is_none() {
+                removed_keys.push(g.group_id.clone());
+            }
+            if !g.bound_email_hash.is_empty() {
+                removed_hashes.push(g.bound_email_hash.clone());
+            }
+        }
+        !should_remove
+    });
+    // Also clean legacy bare group_id board cache if no remaining profile belongs to that group.
+    if !cfg.groups.iter().any(|g| g.group_id == group_id) {
+        removed_keys.push(group_id.trim().to_string());
+    }
     save_family_config(&cfg)?;
-    if let Ok(mut w) = BOARD_CACHE.write() {
-        w.remove(group_id);
+
+    if !removed_keys.is_empty() {
+        if let Ok(mut w) = BOARD_CACHE.write() {
+            for k in &removed_keys {
+                w.remove(k);
+            }
+            save_board_cache_to_disk(&w);
+        }
+        if let Ok(mut w) = LAST_REPORTED_BUCKETS.write() {
+            for k in &removed_keys {
+                w.remove(k);
+            }
+        }
+        if let Ok(mut w) = GROUP_SYNC_GUARDS.write() {
+            for k in &removed_keys {
+                w.remove(k);
+            }
+        }
+        if let Ok(mut w) = SYNC_BUDGET_CACHE.write() {
+            for k in &removed_keys {
+                w.remove(k);
+            }
+            save_sync_budget_to_disk(&w);
+        }
+    }
+    if !removed_hashes.is_empty() {
+        let remaining_hashes: std::collections::HashSet<String> = cfg
+            .groups
+            .iter()
+            .map(|g| g.bound_email_hash.clone())
+            .collect();
+        let mut lf = LOCK_CACHE.read().ok().map(|g| g.clone()).unwrap_or_default();
+        let mut changed = false;
+        for h in removed_hashes {
+            if !remaining_hashes.contains(&h) && lf.locks.remove(&h).is_some() {
+                changed = true;
+            }
+        }
+        if changed {
+            lf.updated_at = Utc::now().timestamp();
+            save_lock_state(&lf);
+        }
     }
     Ok(())
 }
@@ -1987,6 +2191,7 @@ mod tests {
             access_token: None,
             id_token: None,
             expiry: None,
+            has_aicode_scope: None,
             project_id: None,
             label: None,
             source: "oauth".to_string(),
@@ -2232,5 +2437,145 @@ mod tests {
         let loaded = load_board_cache_from_path(&file);
         assert_eq!(loaded.get("fam_1").and_then(|v| v.pointer("/group/name")).and_then(|v| v.as_str()), Some("Test"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_same_group_multi_identity_coexistence_and_isolation() {
+        let mk_profile = |gid: &str, mid: &str, role: &str, email: &str| FamilyGroupProfile {
+            group_id: gid.to_string(),
+            group_name: "Ultra Family".to_string(),
+            endpoint: "https://example.workers.dev".to_string(),
+            mode: "cloudflare".to_string(),
+            role: role.to_string(),
+            member_id: mid.to_string(),
+            display_name: mid.to_string(),
+            manager_name: "Yuu".to_string(),
+            manager_email_masked: "yu***@gmail.com".to_string(),
+            member_token: format!("tok_{mid}"),
+            bound_email: email.to_string(),
+            bound_email_hash: hash_email_sha256(email),
+            bound_email_masked: mask_email(email),
+            joined_at: 1_000,
+            enabled: true,
+            last_sync_at: None,
+            last_error: None,
+            align_status: if role == "manager" { "manager" } else { "aligned" }.to_string(),
+            align_label: "OK".to_string(),
+        };
+
+        let p_member = mk_profile("fam_x", "mem_jankow", "member", "jankow@example.com");
+        let p_manager = mk_profile("fam_x", "mem_yuu", "manager", "yuu@example.com");
+        // Intentionally place member BEFORE manager to verify manager lookup prefers role=="manager"
+        let groups = vec![p_member.clone(), p_manager.clone()];
+
+        assert_eq!(profile_cache_key("fam_x", "mem_yuu"), "fam_x:mem_yuu");
+        assert_eq!(profile_cache_key("fam_x", "mem_jankow"), "fam_x:mem_jankow");
+        assert_eq!(profile_cache_key("fam_x", ""), "fam_x");
+
+        assert_eq!(find_profile_index(&groups, "fam_x", Some("mem_jankow")), Some(0));
+        assert_eq!(find_profile_index(&groups, "fam_x", Some("mem_yuu")), Some(1));
+        assert_eq!(find_profile_index(&groups, "fam_x", None), Some(1));
+        assert_eq!(
+            find_manager_profile(&groups, "fam_x").map(|p| p.member_id.as_str()),
+            Some("mem_yuu")
+        );
+
+        // Incremental bucket cache & rate budget keys must stay isolated per identity
+        let mut bcache = HashMap::new();
+        let row = |hour_ts: i64, reqs: u64| FamilyHourlyBucketRow {
+            hour_ts,
+            model: "gemini-4-neon".to_string(),
+            pool: "gemini".to_string(),
+            requests: reqs,
+            input_tokens: reqs * 1000,
+            output_tokens: reqs * 200,
+            cache_read_tokens: 0,
+            cost_usd: 0.1 * (reqs as f64),
+        };
+        let k_mgr = profile_cache_key("fam_x", "mem_yuu");
+        let k_mem = profile_cache_key("fam_x", "mem_jankow");
+        let (d_mgr, full_mgr) = filter_incremental_buckets_against_cache(&bcache, &k_mgr, 10_000, true, vec![row(1000, 2)]);
+        assert!(full_mgr);
+        let marks: Vec<_> = d_mgr.iter().map(|b| (b.hour_ts, b.model.clone(), bucket_watermark(b))).collect();
+        record_reported_buckets_in_cache(&mut bcache, &k_mgr, 10_000, true, &marks);
+        // Member identity has not reported yet -> must still be treated as full sync
+        let (d_mem, full_mem) = filter_incremental_buckets_against_cache(&bcache, &k_mem, 10_100, true, vec![row(1000, 2)]);
+        assert!(full_mem);
+        assert_eq!(d_mem.len(), 1);
+
+        let now = 300_000i64;
+        let mut budget_map = HashMap::new();
+        record_sync_budget_timestamp(&mut budget_map, &k_mgr, now - 60);
+        record_sync_budget_timestamp(&mut budget_map, &k_mgr, now - 30);
+        assert!(!check_sync_budget_window(&budget_map[&k_mgr], now));
+        assert!(budget_map.get(&k_mem).map(|h| check_sync_budget_window(h, now)).unwrap_or(true));
+
+        // Invite matching must demote already-bound manager email and recommend the other member email
+        let mk_acc = |email: &str| AccountRecord {
+            email: email.to_string(),
+            refresh_token: "rt_dummy".to_string(),
+            access_token: None,
+            id_token: None,
+            expiry: None,
+            has_aicode_scope: Some(true),
+            project_id: None,
+            label: None,
+            source: "oauth".to_string(),
+            disabled: false,
+            tos_status: "ok".to_string(),
+            tos_reason: None,
+            appeal_url: None,
+            tos_checked_at: None,
+            quota: Some(QuotaSnapshot {
+                plan_tier: "ULTRA_20X".to_string(),
+                seven_day: QuotaWindow {
+                    remaining_pct: 80.0,
+                    reset_time: Some("2026-12-26T00:00:00Z".to_string()),
+                    status: "ok".to_string(),
+                },
+                ..Default::default()
+            }),
+            totp_secret: None,
+            backup_codes: None,
+            proxy_url: None,
+            added_at: 0,
+        };
+        let payload = json!({
+            "v": 1,
+            "e": "https://example.workers.dev",
+            "g": "fam_x",
+            "gn": "Ultra Family",
+            "mn": "Yuu",
+            "me": "yu***@example.com",
+            "pt": "ULTRA_20X",
+            "dn": "Jankow",
+            "t": "inv_tok_123",
+            "ph": {
+                "gemini-7d": {
+                    "reset_at": DateTime::parse_from_rfc3339("2026-12-26T00:00:00Z").unwrap().timestamp()
+                }
+            }
+        });
+        let code = format!("GHFAM1.{}", URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes()));
+        let mut existing = std::collections::HashSet::new();
+        existing.insert("yuu@example.com".to_string());
+        let preview = decode_and_match_invite_with_existing(
+            &code,
+            &[mk_acc("yuu@example.com"), mk_acc("jankow@example.com")],
+            &existing,
+        )
+        .unwrap();
+        assert_eq!(preview.recommended_email.as_deref(), Some("jankow@example.com"));
+        let yuu_cand = preview.candidates.iter().find(|c| c.email == "yuu@example.com").unwrap();
+        assert_eq!(yuu_cand.score, 1);
+
+        // Badges map must retain both accounts under the same group
+        let cfg = FamilyConfigFile {
+            groups,
+            ..Default::default()
+        };
+        let badges = rebuild_badges_from_config(&cfg);
+        assert_eq!(badges.get("yuu@example.com").map(|b| b.role.as_str()), Some("manager"));
+        assert_eq!(badges.get("jankow@example.com").map(|b| b.role.as_str()), Some("member"));
     }
 }

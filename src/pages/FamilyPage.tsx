@@ -142,9 +142,12 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
+const profileKeyOf = (g: { group_id: string; member_id: string }) =>
+  `${g.group_id}:${g.member_id}`;
+
 export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPageProps) {
   const [localState, setLocalState] = useState<FamilyLocalState | null>(null);
-  const [activeGroupId, setActiveGroupId] = useState<string>('');
+  const [activeProfileKey, setActiveProfileKey] = useState<string>('');
   const [board, setBoard] = useState<FamilyBoardResponse | null>(null);
   const [loadingBoard, setLoadingBoard] = useState(false);
   const [showOnboarding, setShowOnboarding] = useState(false);
@@ -218,9 +221,9 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
   const loadLocal = useCallback(async () => {
     const st = await api.getFamilyState();
     setLocalState(st);
-    setActiveGroupId((prev) => {
-      if (prev && st.groups.some((g) => g.group_id === prev)) return prev;
-      return st.groups[0]?.group_id || '';
+    setActiveProfileKey((prev) => {
+      if (prev && st.groups.some((g) => profileKeyOf(g) === prev)) return prev;
+      return st.groups[0] ? profileKeyOf(st.groups[0]) : '';
     });
     if (st.groups.length === 0) {
       setShowOnboarding(true);
@@ -249,10 +252,10 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
   );
 
   const loadCachedBoard = useCallback(
-    async (gid: string, forceHydrateRules = false): Promise<boolean> => {
+    async (gid: string, mid?: string, forceHydrateRules = false): Promise<boolean> => {
       if (!gid) return false;
       try {
-        const b = await api.getCachedFamilyBoard(gid);
+        const b = await api.getCachedFamilyBoard(gid, mid);
         if (b && b.ok) {
           setBoard(b);
           hydrateRulesFromBoard(b, gid, forceHydrateRules);
@@ -267,12 +270,12 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
   );
 
   const syncActiveBoard = useCallback(
-    async (gid: string, silent = false, forceHydrateRules = false) => {
+    async (gid: string, mid?: string, silent = false, forceHydrateRules = false) => {
       if (!gid || syncingBoardRef.current) return;
       syncingBoardRef.current = true;
       setLoadingBoard(true);
       try {
-        const b = await api.syncFamilyGroup(gid);
+        const b = await api.syncFamilyGroup(gid, mid);
         setBoard(b);
         hydrateRulesFromBoard(b, gid, forceHydrateRules);
         await loadLocal();
@@ -292,25 +295,45 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
     if (didInitialBootRef.current) return;
     didInitialBootRef.current = true;
     loadLocal().then(async (st) => {
-      const firstId = st.groups[0]?.group_id;
-      if (firstId) {
+      const first = st.groups[0];
+      if (first) {
         // 优先纯读本地磁盘/内存缓存（0 Cloudflare 请求）；仅首次未同步过才发起一次同步
-        const hasCache = await loadCachedBoard(firstId, true);
+        const hasCache = await loadCachedBoard(first.group_id, first.member_id, true);
         if (!hasCache) {
-          syncActiveBoard(firstId, true, true);
+          syncActiveBoard(first.group_id, first.member_id, true, true);
         }
       }
     });
   }, [loadCachedBoard, loadLocal, syncActiveBoard]);
+
+  const activeProfile = useMemo(
+    () => localState?.groups.find((g) => profileKeyOf(g) === activeProfileKey) || null,
+    [localState, activeProfileKey],
+  );
+  const activeGroupId = activeProfile?.group_id || '';
+  const activeMemberId = activeProfile?.member_id || '';
+  const groupCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const g of localState?.groups || []) {
+      map.set(g.group_id, (map.get(g.group_id) || 0) + 1);
+    }
+    return map;
+  }, [localState]);
+  const sameGroupLocalCount = activeGroupId ? (groupCounts.get(activeGroupId) || 0) : 0;
 
   // 停留在家庭组页面时：纯本地缓存 60s 静默刷新 + 监听后端同步推送事件（0 新增 Cloudflare 请求）
   useEffect(() => {
     if (!activeGroupId) return;
     let unlisten: (() => void) | null = null;
     if (isTauriRuntime()) {
-      listen<{ group_id?: string; board?: FamilyBoardResponse }>('family-board-updated', (event) => {
+      listen<{ group_id?: string; member_id?: string; board?: FamilyBoardResponse }>('family-board-updated', (event) => {
         const p = event.payload;
-        if (p && p.group_id === activeGroupId && p.board) {
+        if (
+          p &&
+          p.group_id === activeGroupId &&
+          (!p.member_id || !activeMemberId || p.member_id === activeMemberId) &&
+          p.board
+        ) {
           setBoard(p.board);
           hydrateRulesFromBoard(p.board, activeGroupId, false);
           void loadLocal();
@@ -325,18 +348,13 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'hidden') return;
       void loadLocal();
-      void loadCachedBoard(activeGroupId, false);
+      void loadCachedBoard(activeGroupId, activeMemberId, false);
     }, 60_000);
     return () => {
       window.clearInterval(timer);
       if (unlisten) unlisten();
     };
-  }, [activeGroupId, hydrateRulesFromBoard, loadCachedBoard, loadLocal]);
-
-  const activeProfile = useMemo(
-    () => localState?.groups.find((g) => g.group_id === activeGroupId) || null,
-    [localState, activeGroupId],
-  );
+  }, [activeGroupId, activeMemberId, hydrateRulesFromBoard, loadCachedBoard, loadLocal]);
 
   const handleDecodeInvite = async (rawCode: string) => {
     setInviteInput(rawCode);
@@ -410,8 +428,8 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
       onNotify(`家庭组「${res.group_name}」已创建`);
       setShowOnboarding(false);
       await loadLocal();
-      setActiveGroupId(res.group_id);
-      await syncActiveBoard(res.group_id, true);
+      setActiveProfileKey(profileKeyOf(res));
+      await syncActiveBoard(res.group_id, res.member_id, true);
     } catch (err) {
       onNotify(`创建家庭组失败: ${String(err)}`);
     } finally {
@@ -436,8 +454,8 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
       setInvitePreview(null);
       setShowOnboarding(false);
       await loadLocal();
-      setActiveGroupId(res.group_id);
-      await syncActiveBoard(res.group_id, true);
+      setActiveProfileKey(profileKeyOf(res));
+      await syncActiveBoard(res.group_id, res.member_id, true);
     } catch (err) {
       onNotify(`加入家庭组失败: ${String(err)}`);
     } finally {
@@ -469,7 +487,7 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
       onNotify(`已为 ${invMemberName.trim()} 生成一次性邀请码并复制到剪贴板`);
       setInvMemberName('');
       setInvExpectedEmail('');
-      await syncActiveBoard(activeGroupId, true);
+      await syncActiveBoard(activeGroupId, activeMemberId, true);
     } catch (err) {
       onNotify(`生成邀请码失败: ${String(err)}`);
     } finally {
@@ -493,7 +511,7 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
         },
       });
       onNotify('家庭组治理规则与 Webhook 已保存');
-      await syncActiveBoard(activeGroupId, true);
+      await syncActiveBoard(activeGroupId, activeMemberId, true);
     } catch (err) {
       onNotify(`保存规则失败: ${String(err)}`);
     } finally {
@@ -555,7 +573,7 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
     try {
       await api.updateFamilyMember(activeGroupId, member.id, patch);
       onNotify(successMsg);
-      await syncActiveBoard(activeGroupId, true);
+      await syncActiveBoard(activeGroupId, activeMemberId, true);
     } catch (err) {
       onNotify(`更新成员失败: ${String(err)}`);
     } finally {
@@ -601,7 +619,7 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
     if (!activeGroupId) return;
     setBusyCmd('preview');
     try {
-      const payload = await api.getFamilyReportPreview(activeGroupId);
+      const payload = await api.getFamilyReportPreview(activeGroupId, activeMemberId);
       setPreviewJson(JSON.stringify(payload, null, 2));
     } catch (err) {
       onNotify(`生成透明预览失败: ${String(err)}`);
@@ -673,7 +691,13 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
     </div>
   );
 
-  const isManager = activeProfile?.role === 'manager' || board?.self_role === 'manager';
+  const isManager = activeProfile ? activeProfile.role === 'manager' : board?.self_role === 'manager';
+
+  useEffect(() => {
+    if (!isManager && subTab !== 'board') {
+      setSubTab('board');
+    }
+  }, [isManager, subTab]);
 
   return (
     <div className="family-page">
@@ -685,22 +709,31 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
             <span className="section-title">家庭组共享额度治理</span>
             {localState && localState.groups.length > 0 && (
               <div className="usage-seg-group">
-                {localState.groups.map((g) => (
-                  <button
-                    key={g.group_id}
-                    type="button"
-                    className={`usage-seg-btn ${activeGroupId === g.group_id && !showOnboarding ? 'active' : ''}`}
-                    onClick={() => {
-                      setShowOnboarding(false);
-                      setActiveGroupId(g.group_id);
-                      void loadCachedBoard(g.group_id, true).then((has) => {
-                        if (!has) void syncActiveBoard(g.group_id, true);
-                      });
-                    }}
-                  >
-                    {g.group_name} ({g.role === 'manager' ? '管理员' : '成员'})
-                  </button>
-                ))}
+                {localState.groups.map((g) => {
+                  const pk = profileKeyOf(g);
+                  const hasDup = (groupCounts.get(g.group_id) || 0) > 1;
+                  const roleLabel = g.role === 'manager' ? '管理员' : '成员';
+                  const idSuffix = hasDup
+                    ? `${roleLabel} · ${g.display_name || g.bound_email_masked}`
+                    : roleLabel;
+                  return (
+                    <button
+                      key={pk}
+                      type="button"
+                      className={`usage-seg-btn ${activeProfileKey === pk && !showOnboarding ? 'active' : ''}`}
+                      onClick={() => {
+                        setShowOnboarding(false);
+                        setActiveProfileKey(pk);
+                        if (g.role !== 'manager') setSubTab('board');
+                        void loadCachedBoard(g.group_id, g.member_id, true).then((has) => {
+                          if (!has) void syncActiveBoard(g.group_id, g.member_id, true);
+                        });
+                      }}
+                    >
+                      {g.group_name} ({idSuffix})
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -722,7 +755,7 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
                   type="button"
                   className="btn btn-primary"
                   disabled={loadingBoard}
-                  onClick={() => syncActiveBoard(activeGroupId, false)}
+                  onClick={() => syncActiveBoard(activeGroupId, activeMemberId, false)}
                 >
                   <RefreshCw size={13} className={loadingBoard ? 'spin' : ''} />
                   <span>立即同步</span>
@@ -774,6 +807,12 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
                   <ShieldCheck size={11} />
                   <span>{activeProfile.align_label || '待同步校验'}</span>
                 </span>
+                {sameGroupLocalCount > 1 && (
+                  <span className="family-align-pill aligned">
+                    <Users size={11} />
+                    <span>{`同组本机共 ${sameGroupLocalCount} 个身份协同上报`}</span>
+                  </span>
+                )}
               </div>
               <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
                 最近同步：{fmtAgo(activeProfile.last_sync_at)}（后台每 20 分钟按需对齐）
@@ -1836,15 +1875,19 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
                     className="btn"
                     style={{ fontSize: 11.5, color: 'var(--status-danger)' }}
                     onClick={async () => {
-                      await api.removeFamilyGroupLocal(activeProfile.group_id);
+                      await api.removeFamilyGroupLocal(activeProfile.group_id, activeProfile.member_id);
                       setBoard(null);
-                      onNotify(`已从本机移除家庭组「${activeProfile.group_name}」配置`);
+                      const msg =
+                        sameGroupLocalCount > 1
+                          ? `已从本机移除身份「${activeProfile.display_name || activeProfile.bound_email_masked}」（不影响同组其他身份）`
+                          : `已从本机移除家庭组「${activeProfile.group_name}」配置`;
+                      onNotify(msg);
                       await loadLocal();
                       await onRefreshDashboard();
                     }}
                   >
                     <Trash2 size={12} />
-                    <span>移除当前家庭组本机配置</span>
+                    <span>{sameGroupLocalCount > 1 ? '移除当前身份本机配置' : '移除当前家庭组本机配置'}</span>
                   </button>
                 </div>
               )}

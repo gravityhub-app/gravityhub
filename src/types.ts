@@ -48,11 +48,13 @@ export interface AccountView {
     | 'tos_violation'
     | 'validation_required'
     | 'auth_expired'
+    | 'scope_outdated'
     | 'unknown'
     | string;
   tos_reason: string | null;
   appeal_url: string | null;
   tos_checked_at: number | null;
+  has_aicode_scope?: boolean | null;
   quota: QuotaSnapshot | null;
   has_totp?: boolean;
   added_at: number;

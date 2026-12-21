@@ -216,6 +216,8 @@ pub fn collect_dynamic_plan_tiers(accounts: &[AccountRecord]) -> Vec<String> {
 }
 
 
+pub const REQUIRED_AICODE_SCOPE: &str = "https://www.googleapis.com/auth/aicode";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountRecord {
     pub email: String,
@@ -227,6 +229,8 @@ pub struct AccountRecord {
     #[serde(default)]
     pub expiry: Option<String>,
     #[serde(default)]
+    pub has_aicode_scope: Option<bool>,
+    #[serde(default)]
     pub project_id: Option<String>,
     #[serde(default)]
     pub label: Option<String>,
@@ -235,7 +239,7 @@ pub struct AccountRecord {
     #[serde(default)]
     pub disabled: bool,
     #[serde(default)]
-    pub tos_status: String, // "ok" | "tos_violation" | "validation_required" | "auth_expired" | "unknown"
+    pub tos_status: String, // "ok" | "tos_violation" | "validation_required" | "auth_expired" | "scope_outdated" | "unknown"
     #[serde(default)]
     pub tos_reason: Option<String>,
     #[serde(default)]
@@ -255,11 +259,11 @@ pub struct AccountRecord {
 }
 
 impl AccountRecord {
-    /// Returns true if this account is blocked by TOS, Google verification, or expired OAuth credentials.
+    /// Returns true if this account is blocked by TOS, Google verification, expired OAuth credentials, or missing required scopes.
     pub fn is_restricted_tos(&self) -> bool {
         matches!(
             self.tos_status.as_str(),
-            "tos_violation" | "validation_required" | "auth_expired" | "suspended"
+            "tos_violation" | "validation_required" | "auth_expired" | "scope_outdated" | "suspended"
         )
     }
 
@@ -297,6 +301,8 @@ pub struct AccountView {
     pub tos_reason: Option<String>,
     pub appeal_url: Option<String>,
     pub tos_checked_at: Option<i64>,
+    #[serde(default)]
+    pub has_aicode_scope: Option<bool>,
     pub quota: Option<QuotaSnapshot>,
     pub has_totp: bool,
     pub added_at: i64,

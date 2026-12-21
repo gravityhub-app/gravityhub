@@ -274,6 +274,7 @@ pub async fn login_google_account_via_browser() -> Result<AccountRecord, String>
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
+    let has_aicode_scope = crate::google_api::parse_aicode_scope_from_token_json(&token_json);
 
     let expires_in = token_json
         .get("expires_in")
@@ -316,6 +317,7 @@ pub async fn login_google_account_via_browser() -> Result<AccountRecord, String>
         access_token: Some(access_token),
         id_token,
         expiry: Some(expiry),
+        has_aicode_scope: None,
         project_id: None,
         label: None,
         source: "oauth".to_string(),
@@ -330,6 +332,7 @@ pub async fn login_google_account_via_browser() -> Result<AccountRecord, String>
         proxy_url: None,
         added_at: Utc::now().timestamp(),
     };
+    crate::google_api::apply_aicode_scope_status(&mut rec, has_aicode_scope);
     let _ = crate::google_api::fetch_account_quota(&http, &mut rec).await;
     Ok(rec)
 }
@@ -435,6 +438,7 @@ pub async fn complete_oauth_from_callback_url(input: &str) -> Result<AccountReco
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
+    let has_aicode_scope = crate::google_api::parse_aicode_scope_from_token_json(&token_json);
     let expires_in = token_json
         .get("expires_in")
         .and_then(|v| v.as_i64())
@@ -466,6 +470,7 @@ pub async fn complete_oauth_from_callback_url(input: &str) -> Result<AccountReco
         access_token: Some(access_token),
         id_token,
         expiry: Some(expiry),
+        has_aicode_scope: None,
         project_id: None,
         label: None,
         source: "oauth".to_string(),
@@ -480,6 +485,7 @@ pub async fn complete_oauth_from_callback_url(input: &str) -> Result<AccountReco
         proxy_url: None,
         added_at: Utc::now().timestamp(),
     };
+    crate::google_api::apply_aicode_scope_status(&mut rec, has_aicode_scope);
     let _ = crate::google_api::fetch_account_quota(&client, &mut rec).await;
     Ok(rec)
 }
@@ -674,8 +680,8 @@ pub async fn verify_refresh_token_and_build_record(
     if rt.is_empty() {
         return Err("Refresh Token 不能为空".to_string());
     }
-    let (access_token, expiry, id_token) =
-        crate::google_api::refresh_access_token(client, &rt).await?;
+    let refreshed = crate::google_api::refresh_access_token(client, &rt).await?;
+    let access_token = refreshed.access_token;
 
     let email = match crate::google_api::fetch_userinfo_email(client, &access_token).await {
         Ok(em) => em,
@@ -689,8 +695,9 @@ pub async fn verify_refresh_token_and_build_record(
         email,
         refresh_token: rt,
         access_token: Some(access_token),
-        id_token,
-        expiry: Some(expiry),
+        id_token: refreshed.id_token,
+        expiry: Some(refreshed.expiry),
+        has_aicode_scope: None,
         project_id: None,
         label,
         source: "paste".to_string(),
@@ -705,6 +712,7 @@ pub async fn verify_refresh_token_and_build_record(
         proxy_url: None,
         added_at: Utc::now().timestamp(),
     };
+    crate::google_api::apply_aicode_scope_status(&mut rec, refreshed.has_aicode_scope);
     let _ = crate::google_api::fetch_account_quota(client, &mut rec).await;
     Ok(rec)
 }

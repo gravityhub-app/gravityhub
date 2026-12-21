@@ -94,6 +94,7 @@ let acc_proxy = a.proxy_url.clone();
                 "tos_status": a.tos_status,
                 "tos_reason": a.tos_reason,
                 "appeal_url": a.appeal_url,
+                "has_aicode_scope": a.has_aicode_scope,
                 "disabled": a.disabled,
                 "plan_tier": a.quota.as_ref().map(|q| q.plan_tier.clone()),
                 "quota_5h": a.quota.as_ref().map(|q| q.five_hour.remaining_pct),
@@ -259,12 +260,18 @@ async fn api_switch_account(
     };
 
     if !acc.is_schedulable() {
+        let detail = acc
+            .tos_reason
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|r| format!("：{r}"))
+            .unwrap_or_default();
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "ok": false,
                 "code": "E_ACCOUNT_BLOCKED",
-                "error": format!("账号 {email} 当前状态异常（{}），拒绝切换", acc.tos_status),
+                "error": format!("账号 {email} 当前状态异常（{}），拒绝切换{detail}", acc.tos_status),
             })),
         );
     }
@@ -345,10 +352,19 @@ async fn api_switch_account(
                     })),
                 )
             }
-            Err(e) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "ok": false, "code": "E_LAUNCH_FAILED", "error": e })),
-            ),
+            Err(e) => {
+                if acc.tos_status == "scope_outdated" || acc.has_aicode_scope == Some(false) {
+                    let mut guard = state.vault.lock().await;
+                    vault::upsert_account(&mut guard, acc);
+                    let _ = vault::save_vault(&guard);
+                    drop(guard);
+                    crate::runtime::emit_event(&state, "instances-changed", ());
+                }
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "code": "E_LAUNCH_FAILED", "error": e })),
+                )
+            }
         };
     }
 
@@ -423,6 +439,13 @@ async fn api_switch_account(
             )
         }
         Err(e) => {
+            if acc.tos_status == "scope_outdated" || acc.has_aicode_scope == Some(false) {
+                let mut guard = state.vault.lock().await;
+                vault::upsert_account(&mut guard, acc);
+                let _ = vault::save_vault(&guard);
+                drop(guard);
+                crate::runtime::emit_event(&state, "instances-changed", ());
+            }
             let s_slot = target_slot.clone();
             let s_from = from_email.clone();
             let s_to = email.clone();
@@ -505,12 +528,18 @@ async fn api_launch_slot(
     };
 
     if !acc.is_schedulable() {
+        let detail = acc
+            .tos_reason
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|r| format!("：{r}"))
+            .unwrap_or_default();
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "ok": false,
                 "code": "E_ACCOUNT_BLOCKED",
-                "error": format!("账号 {email} 当前状态异常（{}），禁止拉起副窗", acc.tos_status),
+                "error": format!("账号 {email} 当前状态异常（{}），禁止拉起副窗{detail}", acc.tos_status),
             })),
         );
     }
@@ -547,10 +576,19 @@ async fn api_launch_slot(
                 })),
             )
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "code": "E_LAUNCH_FAILED", "error": e })),
-        ),
+        Err(e) => {
+            if acc.tos_status == "scope_outdated" || acc.has_aicode_scope == Some(false) {
+                let mut guard = state.vault.lock().await;
+                vault::upsert_account(&mut guard, acc);
+                let _ = vault::save_vault(&guard);
+                drop(guard);
+                crate::runtime::emit_event(&state, "instances-changed", ());
+            }
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "code": "E_LAUNCH_FAILED", "error": e })),
+            )
+        }
     }
 }
 
@@ -1458,7 +1496,11 @@ async fn api_family_state(State(state): State<Arc<SharedState>>) -> Json<Value> 
             v
         })
         .collect();
-    let first_group = cfg.groups.first();
+    let first_group = cfg
+        .groups
+        .iter()
+        .find(|g| g.role == "manager")
+        .or_else(|| cfg.groups.first());
     let agent_prompt = crate::family_sync::build_agent_config_prompt(bridge_port, first_group);
     let badges = crate::family_sync::get_account_family_badges();
     Json(json!({
@@ -1483,7 +1525,7 @@ async fn api_family_create_group(
     match crate::family_sync::create_family_group(&state, input).await {
         Ok(p) => (
             StatusCode::OK,
-            Json(json!({ "ok": true, "group_id": p.group_id, "group_name": p.group_name, "role": p.role })),
+            Json(json!({ "ok": true, "group_id": p.group_id, "member_id": p.member_id, "group_name": p.group_name, "role": p.role })),
         ),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))),
     }
@@ -1508,7 +1550,7 @@ async fn api_family_join_group(
     match crate::family_sync::join_family_group(&state, input).await {
         Ok(p) => (
             StatusCode::OK,
-            Json(json!({ "ok": true, "group_id": p.group_id, "group_name": p.group_name, "role": p.role })),
+            Json(json!({ "ok": true, "group_id": p.group_id, "member_id": p.member_id, "group_name": p.group_name, "role": p.role })),
         ),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))),
     }
@@ -1519,11 +1561,12 @@ async fn api_family_sync(
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
     let gid = body.get("group_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let mid = body.get("member_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
     if gid.is_empty() {
         crate::family_sync::sync_all_family_groups(&state).await;
         return (StatusCode::OK, Json(json!({ "ok": true })));
     }
-    match crate::family_sync::sync_group_now(&state, gid).await {
+    match crate::family_sync::sync_group_now_for_profile(&state, gid, mid).await {
         Ok(board) => (StatusCode::OK, Json(json!({ "ok": true, "board": board }))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))),
     }
@@ -1534,6 +1577,7 @@ async fn api_family_board(
     Query(q): Query<HashMap<String, String>>,
 ) -> (StatusCode, Json<Value>) {
     let gid = q.get("group_id").map(|s| s.trim()).unwrap_or("");
+    let mid = q.get("member_id").map(|s| s.trim()).filter(|s| !s.is_empty());
     if gid.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "缺少 group_id" })));
     }
@@ -1542,7 +1586,7 @@ async fn api_family_board(
         .map(|v| v == "1" || v == "true")
         .unwrap_or(false);
     if cached_only {
-        let cached = crate::family_sync::get_cached_board(gid);
+        let cached = crate::family_sync::get_cached_board_for_profile(gid, mid);
         return (
             StatusCode::OK,
             Json(json!({ "ok": true, "board": cached, "cached": true })),
@@ -1550,11 +1594,11 @@ async fn api_family_board(
     }
     let refresh = q.get("refresh").map(|v| v == "1" || v == "true").unwrap_or(false);
     if !refresh {
-        if let Some(cached) = crate::family_sync::get_cached_board(gid) {
+        if let Some(cached) = crate::family_sync::get_cached_board_for_profile(gid, mid) {
             return (StatusCode::OK, Json(json!({ "ok": true, "board": cached })));
         }
     }
-    match crate::family_sync::sync_group_now(&state, gid).await {
+    match crate::family_sync::sync_group_now_for_profile(&state, gid, mid).await {
         Ok(board) => (StatusCode::OK, Json(json!({ "ok": true, "board": board }))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))),
     }
@@ -1565,10 +1609,12 @@ async fn api_family_report_preview(
     Query(q): Query<HashMap<String, String>>,
 ) -> (StatusCode, Json<Value>) {
     let gid = q.get("group_id").map(|s| s.trim()).unwrap_or("");
+    let mid = q.get("member_id").map(|s| s.trim()).filter(|s| !s.is_empty());
     let cfg = crate::family_sync::load_family_config();
-    let Some(profile) = cfg.groups.iter().find(|g| g.group_id == gid) else {
+    let Some(idx) = crate::family_sync::find_profile_index(&cfg.groups, gid, mid) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "家庭组不存在" })));
     };
+    let profile = &cfg.groups[idx];
     match crate::family_sync::build_report_payload(&state, &cfg, profile).await {
         Ok(payload) => (StatusCode::OK, Json(json!({ "ok": true, "payload": payload }))),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))),
@@ -1617,7 +1663,8 @@ async fn api_family_update_member(Json(body): Json<Value>) -> (StatusCode, Json<
 
 async fn api_family_remove_group(Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
     let gid = body.get("group_id").and_then(|v| v.as_str()).unwrap_or("");
-    match crate::family_sync::remove_local_group(gid) {
+    let mid = body.get("member_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+    match crate::family_sync::remove_local_group_profile(gid, mid) {
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))),
     }

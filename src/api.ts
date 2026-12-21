@@ -421,6 +421,21 @@ function buildPreviewSnapshot(): DashboardSnapshot {
         active_in_slots: [],
         sort_score: -1000,
       },
+      {
+        email: 'legacy.token@example.dev',
+        label: '旧 Token',
+        source: 'paste',
+        disabled: false,
+        tos_status: 'scope_outdated',
+        tos_reason: '缺少 aicode 授权权限，切入新版客户端会自动退出登录，需重新 OAuth 登录补齐',
+        appeal_url: null,
+        tos_checked_at: now - 60,
+        has_aicode_scope: false,
+        quota: null,
+        added_at: now - 86400 * 14,
+        active_in_slots: [],
+        sort_score: -1000,
+      },
     ],
     instances,
     settings: previewSettingsState,
@@ -437,7 +452,7 @@ function buildPreviewSnapshot(): DashboardSnapshot {
       next_trigger_at: now + 780,
       next_target_email: 'sam.wu@example.dev',
     },
-    app_version: '0.3.8',
+    app_version: '0.3.9',
     update_status: buildPreviewUpdateStatus(),
     agy_cli: {
       installed: true,
@@ -500,7 +515,7 @@ function buildPreviewUpdateStatus(): UpdateStatus {
   const now = Math.floor(Date.now() / 1000);
   if (mode === 'available') {
     return {
-      current_version: '0.3.8',
+      current_version: '0.3.9',
       platform_key: 'windows-x86_64',
       state: 'available',
       has_update: true,
@@ -525,13 +540,13 @@ function buildPreviewUpdateStatus(): UpdateStatus {
     };
   }
   return {
-    current_version: '0.3.8',
+    current_version: '0.3.9',
     platform_key: 'windows-x86_64',
     state: 'up_to_date',
     has_update: false,
-    latest_version: '0.3.8',
+    latest_version: '0.3.9',
     published_at: '2026-12-19',
-    release_title: 'GravityHub v0.3.8',
+    release_title: 'GravityHub v0.3.9',
     release_notes: PREVIEW_CHANGELOG[0].notes,
     current_notes: PREVIEW_CHANGELOG,
     download_url: null,
@@ -541,7 +556,7 @@ function buildPreviewUpdateStatus(): UpdateStatus {
     total_bytes: 0,
     progress_pct: 0,
     last_checked_at: now - 60,
-    message: '当前已是最新版本 v0.3.8',
+    message: '当前已是最新版本 v0.3.9',
     error: null,
   };
 }
@@ -1182,6 +1197,7 @@ export const api = {
               a.tos_status !== 'suspended' &&
               a.tos_status !== 'validation_required' &&
               a.tos_status !== 'auth_expired' &&
+              a.tos_status !== 'scope_outdated' &&
               !a.disabled),
         )
         .map((a) => ({
@@ -1736,7 +1752,7 @@ async getUpdateStatus(): Promise<UpdateStatus> {
     manager_email: string;
     policy_mode?: string;
     webhook_url?: string;
-  }): Promise<{ ok: boolean; group_id: string; group_name: string; role: string }> {
+  }): Promise<{ ok: boolean; group_id: string; member_id: string; group_name: string; role: string }> {
     if (isTauriRuntime()) {
       return invoke('create_family_group', { input });
     }
@@ -1764,7 +1780,7 @@ async getUpdateStatus(): Promise<UpdateStatus> {
     invite_code: string;
     bound_email: string;
     display_name?: string;
-  }): Promise<{ ok: boolean; group_id: string; group_name: string; role: string }> {
+  }): Promise<{ ok: boolean; group_id: string; member_id: string; group_name: string; role: string }> {
     if (isTauriRuntime()) {
       return invoke('join_family_group', { input });
     }
@@ -1777,13 +1793,18 @@ async getUpdateStatus(): Promise<UpdateStatus> {
       15000,
     );
   },
-  async getCachedFamilyBoard(groupId: string): Promise<FamilyBoardResponse | null> {
+  async getCachedFamilyBoard(groupId: string, memberId?: string): Promise<FamilyBoardResponse | null> {
     if (isTauriRuntime()) {
-      return invoke<FamilyBoardResponse | null>('get_family_board_cached', { groupId });
+      return invoke<FamilyBoardResponse | null>('get_family_board_cached', {
+        groupId,
+        memberId: memberId || null,
+      });
     }
     try {
+      const qs = new URLSearchParams({ group_id: groupId, cached_only: '1' });
+      if (memberId) qs.set('member_id', memberId);
       const resp = await gatewayHttpRequest<{ ok: boolean; board: FamilyBoardResponse | null }>(
-        `/api/family/board?group_id=${encodeURIComponent(groupId)}&cached_only=1`,
+        `/api/family/board?${qs.toString()}`,
         { method: 'GET' },
         5000,
       );
@@ -1792,14 +1813,19 @@ async getUpdateStatus(): Promise<UpdateStatus> {
       return buildPreviewFamilyBoard(groupId);
     }
   },
-  async syncFamilyGroup(groupId: string): Promise<FamilyBoardResponse> {
+  async syncFamilyGroup(groupId: string, memberId?: string): Promise<FamilyBoardResponse> {
     if (isTauriRuntime()) {
-      return invoke<FamilyBoardResponse>('sync_family_group', { groupId });
+      return invoke<FamilyBoardResponse>('sync_family_group', {
+        groupId,
+        memberId: memberId || null,
+      });
     }
     try {
+      const payload: Record<string, string> = { group_id: groupId };
+      if (memberId) payload.member_id = memberId;
       const resp = await gatewayHttpRequest<{ ok: boolean; board: FamilyBoardResponse }>(
         '/api/family/sync',
-        { method: 'POST', body: JSON.stringify({ group_id: groupId }) },
+        { method: 'POST', body: JSON.stringify(payload) },
         15000,
       );
       return resp.board;
@@ -1807,12 +1833,17 @@ async getUpdateStatus(): Promise<UpdateStatus> {
       return buildPreviewFamilyBoard(groupId);
     }
   },
-  async getFamilyReportPreview(groupId: string): Promise<Record<string, unknown>> {
+  async getFamilyReportPreview(groupId: string, memberId?: string): Promise<Record<string, unknown>> {
     if (isTauriRuntime()) {
-      return invoke<Record<string, unknown>>('get_family_report_preview', { groupId });
+      return invoke<Record<string, unknown>>('get_family_report_preview', {
+        groupId,
+        memberId: memberId || null,
+      });
     }
+    const qs = new URLSearchParams({ group_id: groupId });
+    if (memberId) qs.set('member_id', memberId);
     const resp = await gatewayHttpRequest<{ ok: boolean; payload: Record<string, unknown> }>(
-      `/api/family/report-preview?group_id=${encodeURIComponent(groupId)}`,
+      `/api/family/report-preview?${qs.toString()}`,
       { method: 'GET' },
       8000,
     );
@@ -1899,15 +1930,20 @@ async getUpdateStatus(): Promise<UpdateStatus> {
       15000,
     );
   },
-  async removeFamilyGroupLocal(groupId: string): Promise<boolean> {
+  async removeFamilyGroupLocal(groupId: string, memberId?: string): Promise<boolean> {
     if (isTauriRuntime()) {
-      return invoke<boolean>('remove_family_group_local', { groupId });
+      return invoke<boolean>('remove_family_group_local', {
+        groupId,
+        memberId: memberId || null,
+      });
     }
+    const payload: Record<string, string> = { group_id: groupId };
+    if (memberId) payload.member_id = memberId;
     await gatewayHttpRequest(
       '/api/family/group/remove',
       {
         method: 'POST',
-        body: JSON.stringify({ group_id: groupId }),
+        body: JSON.stringify(payload),
       },
       8000,
     );

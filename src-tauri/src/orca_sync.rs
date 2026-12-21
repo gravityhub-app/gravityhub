@@ -367,12 +367,14 @@ async fn ensure_account_access_token(
             return Ok((at.clone(), false));
         }
     }
-    let (at, expiry, id_token) = google_api::refresh_access_token(client, &acc.refresh_token).await?;
-    acc.access_token = Some(at.clone());
-    acc.expiry = Some(expiry);
-    if let Some(it) = id_token {
+    let refreshed = google_api::refresh_access_token(client, &acc.refresh_token).await?;
+    let at = refreshed.access_token.clone();
+    acc.access_token = Some(refreshed.access_token);
+    acc.expiry = Some(refreshed.expiry);
+    if let Some(it) = refreshed.id_token {
         acc.id_token = Some(it);
     }
+    google_api::apply_aicode_scope_status(acc, refreshed.has_aicode_scope);
     Ok((at, true))
 }
 
@@ -588,6 +590,7 @@ mod tests {
             access_token: Some("ya29.sample".to_string()),
             id_token: Some("eyJhbGciOiJSUzI1NiJ9.payload.sig".to_string()),
             expiry: Some("2026-12-03T18:00:00Z".to_string()),
+            has_aicode_scope: None,
             source: "manual".to_string(),
             disabled: false,
             tos_status: "ok".to_string(),

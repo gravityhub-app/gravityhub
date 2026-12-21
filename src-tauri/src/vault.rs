@@ -311,6 +311,13 @@ pub fn upsert_account(vault: &mut VaultData, rec: AccountRecord) {
         if rec.expiry.is_some() {
             existing.expiry = rec.expiry;
         }
+        if token_changed {
+            existing.has_aicode_scope = rec.has_aicode_scope;
+        } else if rec.has_aicode_scope.is_some() {
+            existing.has_aicode_scope = rec.has_aicode_scope;
+        }
+        let incoming_scope_outdated =
+            rec.has_aicode_scope == Some(false) || rec.tos_status == "scope_outdated";
         if rec.project_id.is_some() {
             existing.project_id = rec.project_id;
         }
@@ -327,25 +334,52 @@ pub fn upsert_account(vault: &mut VaultData, rec: AccountRecord) {
             if should_take {
                 existing.quota = Some(incoming_q);
             }
-            // Re-verified credentials revive previously expired/validation_required entries
+            // Re-verified credentials revive previously expired/validation_required/scope_outdated entries
             if existing.tos_status == "validation_required"
                 || existing.tos_status == "auth_expired"
-                || token_changed
+                || (existing.tos_status == "scope_outdated" && !incoming_scope_outdated)
+                || (token_changed && !incoming_scope_outdated)
             {
                 existing.tos_status = "unknown".to_string();
                 existing.tos_reason = None;
                 existing.appeal_url = None;
                 existing.tos_checked_at = None;
                 existing.disabled = false;
+            } else if incoming_scope_outdated && token_changed {
+                existing.tos_status = "scope_outdated".to_string();
+                existing.tos_reason = rec.tos_reason.clone();
+                existing.appeal_url = None;
+                existing.tos_checked_at = rec.tos_checked_at;
+                existing.disabled = false;
             }
         } else if token_changed
             && (existing.tos_status == "validation_required"
-                || existing.tos_status == "auth_expired")
+                || existing.tos_status == "auth_expired"
+                || existing.tos_status == "scope_outdated")
         {
-            existing.tos_status = "unknown".to_string();
-            existing.tos_reason = None;
+            if incoming_scope_outdated {
+                existing.tos_status = "scope_outdated".to_string();
+                existing.tos_reason = rec.tos_reason.clone();
+                existing.appeal_url = None;
+                existing.tos_checked_at = rec.tos_checked_at;
+                existing.disabled = false;
+            } else {
+                existing.tos_status = "unknown".to_string();
+                existing.tos_reason = None;
+                existing.appeal_url = None;
+                existing.tos_checked_at = None;
+                existing.disabled = false;
+            }
+        } else if incoming_scope_outdated
+            && !matches!(
+                existing.tos_status.as_str(),
+                "tos_violation" | "suspended" | "validation_required" | "auth_expired"
+            )
+        {
+            existing.tos_status = "scope_outdated".to_string();
+            existing.tos_reason = rec.tos_reason.clone();
             existing.appeal_url = None;
-            existing.tos_checked_at = None;
+            existing.tos_checked_at = rec.tos_checked_at;
             existing.disabled = false;
         }
         if rec.totp_secret.is_some() {
@@ -412,6 +446,7 @@ fn extract_from_json_value(v: &serde_json::Value, source: &str) -> Vec<AccountRe
                     access_token: access,
                     id_token: None,
                     expiry,
+                    has_aicode_scope: None,
                     project_id,
                     label: None,
                     source: source.to_string(),
@@ -559,6 +594,7 @@ fn import_cockpit_encrypted_accounts(cdir: &Path) -> Vec<AccountRecord> {
                         access_token: access,
                         id_token: None,
                         expiry,
+                        has_aicode_scope: None,
                         project_id: val
                             .get("project_id")
                             .and_then(|v| v.as_str())
@@ -823,6 +859,7 @@ mod tests {
             access_token: None,
             id_token: None,
             expiry: None,
+            has_aicode_scope: None,
             project_id: None,
             label: None,
             source: "oauth".to_string(),
@@ -865,6 +902,7 @@ mod tests {
             access_token: None,
             id_token: None,
             expiry: None,
+            has_aicode_scope: None,
             project_id: None,
             label: None,
             source: "manual".to_string(),
@@ -910,6 +948,7 @@ mod tests {
             access_token: None,
             id_token: None,
             expiry: None,
+            has_aicode_scope: None,
             project_id: None,
             label: None,
             source: "cockpit".to_string(),
@@ -952,6 +991,7 @@ mod tests {
             access_token: None,
             id_token: None,
             expiry: None,
+            has_aicode_scope: None,
             project_id: None,
             label: None,
             source: "cockpit".to_string(),
@@ -1049,5 +1089,53 @@ mod tests {
         assert!(cleared.oauth_client_secret.is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_upsert_account_revives_scope_outdated_on_new_token_only() {
+        let mut vault = VaultData::default();
+        let old = AccountRecord {
+            email: "veer@example.com".to_string(),
+            refresh_token: "1//old".to_string(),
+            access_token: None,
+            id_token: None,
+            expiry: None,
+            has_aicode_scope: Some(false),
+            project_id: None,
+            label: None,
+            source: "paste".to_string(),
+            disabled: false,
+            tos_status: "scope_outdated".to_string(),
+            tos_reason: Some("缺少 aicode".to_string()),
+            appeal_url: None,
+            tos_checked_at: Some(100),
+            quota: None,
+            totp_secret: None,
+            backup_codes: None,
+            proxy_url: None,
+            added_at: 100,
+        };
+        upsert_account(&mut vault, old.clone());
+        assert_eq!(vault.accounts[0].tos_status, "scope_outdated");
+
+        // New OAuth token with aicode scope revives account
+        let mut renewed = old.clone();
+        renewed.refresh_token = "1//new-oauth".to_string();
+        renewed.has_aicode_scope = Some(true);
+        renewed.tos_status = "ok".to_string();
+        renewed.tos_reason = None;
+        upsert_account(&mut vault, renewed);
+        assert_eq!(vault.accounts[0].has_aicode_scope, Some(true));
+        assert_eq!(vault.accounts[0].tos_status, "unknown");
+        assert!(vault.accounts[0].tos_reason.is_none());
+
+        // Replacing with another legacy token missing aicode keeps it scope_outdated
+        let mut bad_again = old;
+        bad_again.refresh_token = "1//another-legacy".to_string();
+        bad_again.has_aicode_scope = Some(false);
+        bad_again.tos_status = "scope_outdated".to_string();
+        upsert_account(&mut vault, bad_again);
+        assert_eq!(vault.accounts[0].has_aicode_scope, Some(false));
+        assert_eq!(vault.accounts[0].tos_status, "scope_outdated");
     }
 }

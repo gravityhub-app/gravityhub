@@ -1176,6 +1176,16 @@ pub fn set_agy_shared_server_env(enabled: bool) -> Result<String, String> {
     }
 }
 
+pub fn ensure_account_has_aicode_scope(acc: &AccountRecord) -> Result<(), String> {
+    if acc.has_aicode_scope == Some(false) || acc.tos_status == "scope_outdated" {
+        return Err(format!(
+            "账号 {} 缺少 aicode 授权权限，切入新版客户端会自动退出登录，请在 GravityHub 点击「重新登录」完成 Google OAuth 授权",
+            acc.email
+        ));
+    }
+    Ok(())
+}
+
 pub async fn switch_agy_cli_account(
     state: &std::sync::Arc<crate::daemon::SharedState>,
     email: &str,
@@ -1196,9 +1206,13 @@ pub async fn switch_agy_cli_account(
 
     let client = crate::google_api::build_http_client_for_proxy(acc.proxy_url.as_deref())?;
     let prev_at = acc.access_token.clone();
+    let prev_scope = acc.has_aicode_scope;
+    let prev_status = acc.tos_status.clone();
     let access_token = crate::google_api::ensure_access_token(&client, &mut acc).await?;
-    let token_changed = prev_at.as_deref() != Some(access_token.as_str());
-    if token_changed {
+    let meta_changed = prev_at.as_deref() != Some(access_token.as_str())
+        || prev_scope != acc.has_aicode_scope
+        || prev_status != acc.tos_status;
+    if meta_changed {
         let mut v = state.vault.lock().await;
         if let Some(slot) = v
             .accounts
@@ -1208,7 +1222,9 @@ pub async fn switch_agy_cli_account(
             *slot = acc.clone();
         }
         let _ = crate::vault::save_vault(&v);
+        crate::runtime::emit_event(state, "instances-changed", ());
     }
+    ensure_account_has_aicode_scope(&acc)?;
 
     let prev_cli_email = read_primary_cli_email().unwrap_or_default();
     let payload = credential::build_compact_antigravity_oauth_payload(&acc, &access_token);
@@ -1838,6 +1854,7 @@ pub async fn switch_slot_account_verified(
 ) -> Result<SwitchOutcome, String> {
     let client = google_api::build_http_client_for_account(acc)?;
     let access_token = google_api::ensure_access_token_for_credential(&client, acc).await?;
+    ensure_account_has_aicode_scope(acc)?;
     let payload = credential::build_antigravity_oauth_payload(acc, &access_token);
     let target_email = acc.email.trim().to_lowercase();
 
@@ -2772,6 +2789,7 @@ pub async fn launch_new_slot(
     // Write account OAuth token before launch (both Desktop App & agy CLI paths)
     let client = google_api::build_http_client_for_account(acc)?;
     let access_token = google_api::ensure_access_token_for_credential(&client, acc).await?;
+    ensure_account_has_aicode_scope(acc)?;
     let payload = credential::build_antigravity_oauth_payload(acc, &access_token);
     credential::write_home_tokens_in_place(&slot_home, &payload)?;
 
@@ -3396,5 +3414,37 @@ mod tests {
         assert!(extract_conversation_id_from_cmd("agy").is_none());
         assert!(is_process_pid_alive(std::process::id()));
         assert!(!is_process_pid_alive(u32::MAX - 3));
+    }
+
+    #[test]
+    fn test_ensure_account_has_aicode_scope_blocks_outdated() {
+        let mut acc = AccountRecord {
+            email: "legacy@example.com".to_string(),
+            refresh_token: "1//rt".to_string(),
+            access_token: None,
+            id_token: None,
+            expiry: None,
+            has_aicode_scope: Some(false),
+            project_id: None,
+            label: None,
+            source: "paste".to_string(),
+            disabled: false,
+            tos_status: "scope_outdated".to_string(),
+            tos_reason: None,
+            appeal_url: None,
+            tos_checked_at: None,
+            quota: None,
+            totp_secret: None,
+            backup_codes: None,
+            proxy_url: None,
+            added_at: 0,
+        };
+        let err = ensure_account_has_aicode_scope(&acc).unwrap_err();
+        assert!(err.contains("aicode"));
+        assert!(err.contains("重新登录"));
+
+        acc.has_aicode_scope = Some(true);
+        acc.tos_status = "ok".to_string();
+        assert!(ensure_account_has_aicode_scope(&acc).is_ok());
     }
 }

@@ -391,7 +391,8 @@ export function WorkspacePage({
         acc.tos_status === 'tos_violation' ||
         acc.tos_status === 'suspended' ||
         acc.tos_status === 'validation_required' ||
-        acc.tos_status === 'auth_expired'
+        acc.tos_status === 'auth_expired' ||
+        acc.tos_status === 'scope_outdated'
       ) {
         abnormal.push(acc);
       } else {
@@ -1741,8 +1742,10 @@ export function WorkspacePage({
                     acc.tos_status === 'tos_violation' || acc.tos_status === 'suspended';
                   const isValidationRequired = acc.tos_status === 'validation_required';
                   const isAuthExpired = acc.tos_status === 'auth_expired';
-                  const isDisabledUnknown = !isTosBanned && !isValidationRequired && !isAuthExpired;
-                  const needsRelogin = isAuthExpired || isDisabledUnknown;
+                  const isScopeOutdated = acc.tos_status === 'scope_outdated';
+                  const isDisabledUnknown =
+                    !isTosBanned && !isValidationRequired && !isAuthExpired && !isScopeOutdated;
+                  const needsRelogin = isAuthExpired || isScopeOutdated || isDisabledUnknown;
                   const hasActionLinkFlow = isValidationRequired || isTosBanned;
                   const isRechecking = busyAction === `recheck:${acc.email}`;
                   const copyKey = `copy:${acc.email}`;
@@ -1787,7 +1790,9 @@ export function WorkspacePage({
                               ? '需完成验证'
                               : isAuthExpired
                                 ? '凭证过期'
-                                : '已停用 / 需重登'}
+                                : isScopeOutdated
+                                  ? '缺 aicode 权限'
+                                  : '已停用 / 需重登'}
                         </span>
                         {freshness && (
                           <span
@@ -1863,7 +1868,11 @@ export function WorkspacePage({
                             className="btn btn-sm"
                             disabled={busyAction !== null || linkBusyKey !== null}
                             onClick={onOAuthLogin}
-                            title="凭证已失效或停用，点击重新走 Google OAuth 登录以恢复该账号"
+                            title={
+                              isScopeOutdated
+                                ? '当前 Token 缺少 aicode 权限，切入新版客户端会自动退登，点击重新走 Google OAuth 登录补齐'
+                                : '凭证已失效或停用，点击重新走 Google OAuth 登录以恢复该账号'
+                            }
                           >
                             <KeyRound size={12} />
                             <span>重新登录</span>

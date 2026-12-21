@@ -940,11 +940,13 @@ pub(crate) fn account_metadata_mutated(
     before_status: &str,
     before_checked: Option<i64>,
     before_token: Option<&str>,
+    before_aicode_scope: Option<bool>,
     acc: &AccountRecord,
 ) -> bool {
     acc.tos_status != before_status
         || acc.tos_checked_at != before_checked
         || acc.access_token.as_deref() != before_token
+        || acc.has_aicode_scope != before_aicode_scope
 }
 
 pub(crate) fn next_jittered_hot_interval_secs() -> i64 {
@@ -1019,6 +1021,7 @@ async fn refresh_overdue_reset_accounts(
         let prev_status = acc.tos_status.clone();
         let prev_checked = acc.tos_checked_at;
         let prev_tok = acc.access_token.clone();
+        let prev_scope = acc.has_aicode_scope;
         let ok = match crate::google_api::build_http_client_for_account(&acc) {
             Ok(client) => crate::google_api::fetch_account_quota(&client, &mut acc)
                 .await
@@ -1027,7 +1030,14 @@ async fn refresh_overdue_reset_accounts(
         };
         let attempt_now = Utc::now().timestamp();
         record_quota_attempt_outcome(&state, &acc.email, ok, attempt_now).await;
-        let dirty = ok || account_metadata_mutated(&prev_status, prev_checked, prev_tok.as_deref(), &acc);
+        let dirty = ok
+            || account_metadata_mutated(
+                &prev_status,
+                prev_checked,
+                prev_tok.as_deref(),
+                prev_scope,
+                &acc,
+            );
         updated.push((acc, dirty));
     }
 
@@ -1187,6 +1197,7 @@ let gw_enabled = false;
         let prev_status = acc.tos_status.clone();
         let prev_checked = acc.tos_checked_at;
         let prev_tok = acc.access_token.clone();
+        let prev_scope = acc.has_aicode_scope;
         let ok = match crate::google_api::build_http_client_for_account(&acc) {
             Ok(client) => crate::google_api::fetch_account_quota(&client, &mut acc)
                 .await
@@ -1195,7 +1206,14 @@ let gw_enabled = false;
         };
         let attempt_now = Utc::now().timestamp();
         record_quota_attempt_outcome(&state, &acc.email, ok, attempt_now).await;
-        let dirty = ok || account_metadata_mutated(&prev_status, prev_checked, prev_tok.as_deref(), &acc);
+        let dirty = ok
+            || account_metadata_mutated(
+                &prev_status,
+                prev_checked,
+                prev_tok.as_deref(),
+                prev_scope,
+                &acc,
+            );
         updated.push((acc, dirty));
     }
 
@@ -1253,6 +1271,7 @@ pub async fn run_silent_tos_and_quota_check(state: Arc<SharedState>) {
     for mut acc in accounts {
         if acc.disabled
             || acc.tos_status == "auth_expired"
+            || acc.tos_status == "scope_outdated"
             || acc.tos_status == "tos_violation"
         {
             updated.push((acc, false));
@@ -1289,6 +1308,7 @@ pub async fn run_silent_tos_and_quota_check(state: Arc<SharedState>) {
         let prev_status = acc.tos_status.clone();
         let prev_checked = acc.tos_checked_at;
         let prev_tok = acc.access_token.clone();
+        let prev_scope = acc.has_aicode_scope;
         let mut dirty = false;
         let mut attempt_ok = true;
 
@@ -1308,7 +1328,13 @@ pub async fn run_silent_tos_and_quota_check(state: Arc<SharedState>) {
             }
         }
 
-        if account_metadata_mutated(&prev_status, prev_checked, prev_tok.as_deref(), &acc) {
+        if account_metadata_mutated(
+            &prev_status,
+            prev_checked,
+            prev_tok.as_deref(),
+            prev_scope,
+            &acc,
+        ) {
             dirty = true;
         }
         record_quota_attempt_outcome(&state, &acc.email, attempt_ok, Utc::now().timestamp()).await;
@@ -1361,6 +1387,7 @@ pub async fn refresh_all_quotas_fast(
     for acc in accounts {
         if acc.disabled
             || acc.tos_status == "auth_expired"
+            || acc.tos_status == "scope_outdated"
             || acc.tos_status == "tos_violation"
         {
             continue;
@@ -1396,6 +1423,7 @@ pub async fn refresh_all_quotas_fast(
             let prev_status = acc.tos_status.clone();
             let prev_checked = acc.tos_checked_at;
             let prev_tok = acc.access_token.clone();
+            let prev_scope = acc.has_aicode_scope;
             let ok = match crate::google_api::build_http_client_for_account(&acc) {
                 Ok(client) => crate::google_api::fetch_account_quota(&client, &mut acc)
                     .await
@@ -1405,7 +1433,13 @@ pub async fn refresh_all_quotas_fast(
             let attempt_now = Utc::now().timestamp();
             record_quota_attempt_outcome(&st_c, &acc.email, ok, attempt_now).await;
             let dirty = ok
-                || account_metadata_mutated(&prev_status, prev_checked, prev_tok.as_deref(), &acc);
+                || account_metadata_mutated(
+                    &prev_status,
+                    prev_checked,
+                    prev_tok.as_deref(),
+                    prev_scope,
+                    &acc,
+                );
             (acc, ok, dirty)
         });
     }
@@ -1490,6 +1524,8 @@ pub async fn recheck_single_account(
             .ok_or_else(|| format!("账号库中未找到 {target}"))?
     };
 
+    // Force fresh OAuth token scope check when user explicitly rechecks a single account.
+    acc.has_aicode_scope = None;
     let client = crate::google_api::build_http_client_for_account(&acc)?;
     let probe_res = crate::google_api::probe_account_tos(&client, &mut acc).await;
 
@@ -1527,6 +1563,10 @@ pub async fn recheck_single_account(
         }
         "tos_violation" => format!("{} 仍处于服务条款受限状态（TOS_VIOLATION）", acc.email),
         "auth_expired" => format!("{} 登录凭证已过期，请重新授权登录", acc.email),
+        "scope_outdated" => format!(
+            "{} 缺少 aicode 授权权限，切入新版客户端会自动退出登录，请点击「重新登录」补齐",
+            acc.email
+        ),
         other => format!("{} 复核完成（状态：{other}）", acc.email),
     };
 
@@ -3042,6 +3082,7 @@ mod tests {
             access_token: None,
             id_token: None,
             expiry: None,
+            has_aicode_scope: None,
             project_id: None,
             label: None,
             source: "manual".to_string(),
@@ -3445,6 +3486,7 @@ mod tests {
             access_token: None,
             id_token: None,
             expiry: None,
+            has_aicode_scope: None,
             project_id: None,
             label: None,
             source: "oauth".to_string(),
@@ -3560,6 +3602,7 @@ mod tests {
                 access_token: None,
                 id_token: None,
                 expiry: None,
+                has_aicode_scope: None,
                 project_id: None,
                 source: "test".to_string(),
                 disabled,
@@ -3638,6 +3681,7 @@ assert!(!hot.contains("gw@example.com"));
             access_token: None,
             id_token: None,
             expiry: None,
+            has_aicode_scope: None,
             project_id: None,
             source: "test".to_string(),
             disabled: false,
@@ -3651,12 +3695,18 @@ assert!(!hot.contains("gw@example.com"));
             proxy_url: None,
             added_at: 0,
         };
-        assert!(!account_metadata_mutated("ok", Some(100), None, &acc));
+        assert!(!account_metadata_mutated("ok", Some(100), None, None, &acc));
 
         // Simulate error branch marking account auth_expired
         acc.tos_status = "auth_expired".to_string();
         acc.tos_checked_at = Some(200);
-        assert!(account_metadata_mutated("ok", Some(100), None, &acc));
+        assert!(account_metadata_mutated("ok", Some(100), None, None, &acc));
+
+        // Scope change alone should trigger dirty persistence
+        acc.tos_status = "ok".to_string();
+        acc.tos_checked_at = Some(100);
+        acc.has_aicode_scope = Some(false);
+        assert!(account_metadata_mutated("ok", Some(100), None, None, &acc));
     }
 
     #[test]
