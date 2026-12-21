@@ -121,7 +121,10 @@ export function TrayPopover() {
       if (e.key === 'gravityhub-theme') syncThemeFromStorage();
     };
     window.addEventListener('storage', onStorage);
-    const interval = window.setInterval(loadData, 20000);
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      loadData();
+    }, 30000);
 
     let unlisten: (() => void) | null = null;
     let unlistenInstances: (() => void) | null = null;
@@ -134,6 +137,7 @@ export function TrayPopover() {
         })
         .catch(() => {});
       listen('instances-changed', () => {
+        if (document.visibilityState === 'hidden') return;
         loadData();
       })
         .then((fn) => {

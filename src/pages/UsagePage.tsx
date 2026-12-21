@@ -248,8 +248,9 @@ export function UsagePage({
       }
     }
     const timer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
       loadData(viewMode, selectedDay, resetMode, selectedCycleId, false, true);
-    }, 15000);
+    }, 30000);
     return () => window.clearInterval(timer);
   }, [viewMode, selectedDay, resetMode, selectedCycleId, loadData]);
 

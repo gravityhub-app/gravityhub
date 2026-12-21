@@ -46,6 +46,39 @@ pub struct SharedState {
     pub last_live_recheck_at: Mutex<HashMap<String, i64>>,
     pub next_hot_quota_check_at: AtomicI64,
     pub cli_override_keyring_email: Mutex<Option<String>>,
+    pub in_flight_quota_emails: Arc<std::sync::Mutex<HashSet<String>>>,
+}
+
+pub struct AccountQuotaFlightGuard {
+    set: Arc<std::sync::Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for AccountQuotaFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.set.lock() {
+            g.remove(&self.key);
+        }
+    }
+}
+
+pub fn try_acquire_account_quota_flight(
+    state: &Arc<SharedState>,
+    email: &str,
+) -> Option<AccountQuotaFlightGuard> {
+    let key = email.trim().to_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    let mut g = state.in_flight_quota_emails.lock().ok()?;
+    if g.insert(key.clone()) {
+        Some(AccountQuotaFlightGuard {
+            set: state.in_flight_quota_emails.clone(),
+            key,
+        })
+    } else {
+        None
+    }
 }
 
 impl SharedState {
@@ -85,6 +118,7 @@ impl SharedState {
             last_live_recheck_at: Mutex::new(HashMap::new()),
             next_hot_quota_check_at: AtomicI64::new(0),
             cli_override_keyring_email: Mutex::new(None),
+            in_flight_quota_emails: Arc::new(std::sync::Mutex::new(HashSet::new())),
         }
     }
 }
@@ -218,6 +252,9 @@ async fn run_primary_keyring_guard_tick(
     insts: &[InstanceInfo],
     switch_snap: &HashMap<String, i64>,
 ) {
+    if state.readonly_mode.load(Ordering::Relaxed) {
+        return;
+    }
     let Some(primary) = insts.iter().find(|i| i.is_primary) else {
         return;
     };
@@ -236,7 +273,7 @@ async fn run_primary_keyring_guard_tick(
         .map(|&t| now - t <= 35)
         .unwrap_or(false);
     let last_heal = state.last_keyring_heal_at.load(Ordering::Relaxed);
-    let in_cooldown = last_heal > 0 && now - last_heal < 15;
+    let in_cooldown = last_heal > 0 && now - last_heal < KEYRING_GUARD_COOLDOWN_SECS;
     let desired = state.settings.lock().await.desired_primary_email.clone();
 
     let (kr_email, file_email, unified_matches_live) = tokio::task::spawn_blocking({
@@ -310,13 +347,29 @@ async fn run_primary_keyring_guard_tick(
             let Some(mut acc) = maybe_acc else {
                 return;
             };
+            let exp_key = acc.email.trim().to_lowercase();
+            let in_backoff = state
+                .quota_failure_backoff
+                .lock()
+                .await
+                .get(&exp_key)
+                .map(|(_, until)| now < *until)
+                .unwrap_or(false);
+            if in_backoff {
+                return;
+            }
+            // Stamp cooldown BEFORE any Google OAuth call so failures never spin in a 4s loop.
+            state.last_keyring_heal_at.store(now, Ordering::Relaxed);
             let Ok(client) = crate::google_api::build_http_client_for_account(&acc) else {
+                record_quota_attempt_outcome(state, &acc.email, false, now).await;
                 return;
             };
             let Ok(access_token) = crate::google_api::ensure_access_token_for_credential(&client, &mut acc).await
             else {
+                record_quota_attempt_outcome(state, &acc.email, false, now).await;
                 return;
             };
+            record_quota_attempt_outcome(state, &acc.email, true, now).await;
             let payload = crate::credential::build_antigravity_oauth_payload(&acc, &access_token);
             let write_res = tokio::task::spawn_blocking(move || {
                 crate::credential::write_primary_credential(&payload)
@@ -325,7 +378,6 @@ async fn run_primary_keyring_guard_tick(
             .unwrap_or_else(|e| Err(format!("写回主凭据线程失败: {e}")));
 
             if write_res.is_ok() {
-                state.last_keyring_heal_at.store(now, Ordering::Relaxed);
                 {
                     let mut v = state.vault.lock().await;
                     vault::upsert_account(&mut v, acc.clone());
@@ -370,6 +422,17 @@ async fn run_primary_keyring_guard_tick(
 async fn run_background_update_tick(state: &Arc<SharedState>) {
     let upd_cfg = state.settings.lock().await.update.clone();
     if !upd_cfg.auto_check || upd_cfg.manifest_url.trim().is_empty() {
+        return;
+    }
+    let now_pre = Utc::now().timestamp();
+    let last_checked = state
+        .update_state
+        .lock()
+        .await
+        .last_checked_at
+        .or(upd_cfg.last_checked_at)
+        .unwrap_or(0);
+    if last_checked > 0 && now_pre.saturating_sub(last_checked) < 6 * 3600 {
         return;
     }
     let Ok(status) = crate::updater::check_for_updates(state, None).await else {
@@ -1016,6 +1079,9 @@ async fn refresh_overdue_reset_accounts(
     state: Arc<SharedState>,
     last_attempt: Arc<Mutex<HashMap<String, i64>>>,
 ) {
+    let Ok(_guard) = state.full_quota_refresh_lock.try_lock() else {
+        return;
+    };
     let now = Utc::now().timestamp();
     let (accounts, insts, backoff_snap) = {
         let v = state.vault.lock().await;
@@ -1070,6 +1136,9 @@ async fn refresh_overdue_reset_accounts(
         if idx > 0 {
             stagger_delay_ms(2000, 5000).await;
         }
+        let Some(_flight) = try_acquire_account_quota_flight(&state, &acc.email) else {
+            continue;
+        };
         let prev_status = acc.tos_status.clone();
         let prev_checked = acc.tos_checked_at;
         let prev_tok = acc.access_token.clone();
@@ -1111,12 +1180,8 @@ async fn refresh_overdue_reset_accounts(
     }
 }
 
-pub const FOREGROUND_STALE_REFRESH_SECS: i64 = 600;
-
-
-fn is_gateway_account_active(_acc: &AccountRecord, _gateway_enabled: bool) -> bool {
-    false
-}
+pub const KEYRING_GUARD_COOLDOWN_SECS: i64 = 300;
+pub const FOREGROUND_STALE_REFRESH_SECS: i64 = 1800;
 
 /// Collect the hot account set that deserves low-frequency background quota monitoring:
 /// STRICTLY only accounts currently active in a running desktop Antigravity window.
@@ -1183,6 +1248,9 @@ fn read_family_bound_emails_best_effort() -> HashSet<String> {
 /// active family-bound accounts, or just-elapsed reset windows). Idle standby and unavailable
 /// accounts produce ZERO outbound requests while minimized to the tray.
 pub async fn run_hot_quota_check(state: Arc<SharedState>) {
+    let Ok(_guard) = state.full_quota_refresh_lock.try_lock() else {
+        return;
+    };
     let now = Utc::now().timestamp();
     let (accounts, gateway_enabled, insts, backoff_snap) = {
         let v = state.vault.lock().await;
@@ -1232,6 +1300,9 @@ let gw_enabled = false;
         if idx > 0 {
             stagger_delay_ms(2000, 5000).await;
         }
+        let Some(_flight) = try_acquire_account_quota_flight(&state, &acc.email) else {
+            continue;
+        };
         let prev_status = acc.tos_status.clone();
         let prev_checked = acc.tos_checked_at;
         let prev_tok = acc.access_token.clone();
@@ -1272,10 +1343,13 @@ let gw_enabled = false;
         let _ = vault::save_vault(&guard);
         crate::runtime::emit_event(&state, "instances-changed", ());
     }
+    state
+        .last_full_quota_refresh_at
+        .store(Utc::now().timestamp(), Ordering::Relaxed);
 }
 
 /// Trigger an asynchronous hot-account refresh when the main window becomes active/visible
-/// and cached pool data is older than `FOREGROUND_STALE_REFRESH_SECS` (10 minutes).
+/// and cached pool data is older than `FOREGROUND_STALE_REFRESH_SECS` (30 minutes).
 pub fn trigger_foreground_stale_refresh_if_needed(state: Arc<SharedState>) -> bool {
     let now = Utc::now().timestamp();
     let last = state.last_full_quota_refresh_at.load(Ordering::Relaxed);
@@ -1325,6 +1399,7 @@ pub async fn run_silent_tos_and_quota_check_for_emails(
             || acc.tos_status == "auth_expired"
             || acc.tos_status == "scope_outdated"
             || acc.tos_status == "tos_violation"
+            || acc.tos_status == "validation_required"
         {
             continue;
         }
@@ -1335,6 +1410,18 @@ pub async fn run_silent_tos_and_quota_check_for_emails(
         {
             continue;
         }
+        // Skip accounts whose quota was just verified within the last 5 minutes (prevents double-fetch after add/OAuth).
+        if acc
+            .quota
+            .as_ref()
+            .map(|q| now - q.updated_at < 300 && q.model_count > 0)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Some(_flight) = try_acquire_account_quota_flight(&state, &acc.email) else {
+            continue;
+        };
         if made_network_call {
             stagger_delay_ms(1500, 3000).await;
         }
@@ -1464,6 +1551,9 @@ pub async fn refresh_all_quotas_fast(
         if idx > 0 {
             stagger_delay_ms(1500, 3000).await;
         }
+        let Some(_flight) = try_acquire_account_quota_flight(&state, &acc.email) else {
+            continue;
+        };
         let prev_status = acc.tos_status.clone();
         let prev_checked = acc.tos_checked_at;
         let prev_tok = acc.access_token.clone();
@@ -1510,7 +1600,8 @@ pub async fn refresh_all_quotas_fast(
     (ok_cnt, err_cnt, skipped_cnt)
 }
 
-/// Re-probe a single account's real Google TOS / verification / OAuth status and refresh its quota when healthy.
+/// Re-probe a single account's real Google TOS / verification / OAuth status and refresh its quota
+/// in a single serial pass (zero duplicate `loadCodeAssist` / `retrieveUserQuotaSummary` calls).
 pub async fn recheck_single_account(
     state: &Arc<SharedState>,
     email: &str,
@@ -1519,6 +1610,39 @@ pub async fn recheck_single_account(
     if target.is_empty() {
         return Err("邮箱不能为空".to_string());
     }
+    let now = Utc::now().timestamp();
+    if !try_reserve_live_recheck(state, &target, now, 15).await {
+        let existing_status = {
+            let guard = state.vault.lock().await;
+            guard
+                .accounts
+                .iter()
+                .find(|a| a.email.trim().to_lowercase() == target)
+                .map(|a| a.tos_status.clone())
+                .unwrap_or_else(|| "unknown".to_string())
+        };
+        return Ok((
+            existing_status,
+            format!("{target} 刚刚已核验过，请稍候再试（防连点保护）"),
+        ));
+    }
+
+    let Some(_flight) = try_acquire_account_quota_flight(state, &target) else {
+        let existing_status = {
+            let guard = state.vault.lock().await;
+            guard
+                .accounts
+                .iter()
+                .find(|a| a.email.trim().to_lowercase() == target)
+                .map(|a| a.tos_status.clone())
+                .unwrap_or_else(|| "unknown".to_string())
+        };
+        return Ok((
+            existing_status,
+            format!("{target} 正在核验中，请稍候（防并发重打保护）"),
+        ));
+    };
+
     let mut acc = {
         let guard = state.vault.lock().await;
         guard
@@ -1529,50 +1653,65 @@ pub async fn recheck_single_account(
             .ok_or_else(|| format!("账号库中未找到 {target}"))?
     };
 
-    // Force fresh OAuth token scope check when user explicitly rechecks a single account.
+    // Force fresh OAuth token scope & full read-only metadata check when user explicitly rechecks a single account.
     acc.has_aicode_scope = None;
     let client = crate::google_api::build_http_client_for_account(&acc)?;
-    let probe_res = crate::google_api::probe_account_tos(&client, &mut acc).await;
+    let fetch_res =
+        crate::google_api::fetch_account_quota_with_options(&client, &mut acc, true).await;
 
-    let status_out = match probe_res {
-        Ok(st) => st,
-        Err(e) => {
-            let mut guard = state.vault.lock().await;
-            if let Some(slot) = guard
-                .accounts
-                .iter_mut()
-                .find(|a| a.email.trim().to_lowercase() == target)
-            {
-                *slot = acc;
-                let _ = vault::save_vault(&guard);
-            }
-            return Err(e);
-        }
-    };
-
-    let msg = match status_out.as_str() {
-        "ok" => {
-            acc.disabled = false;
-            acc.tos_status = "ok".to_string();
-            acc.tos_reason = None;
-            acc.appeal_url = None;
-            let _ = crate::google_api::fetch_account_quota(&client, &mut acc).await;
-            format!("复核通过：{} 已恢复可用", acc.email)
-        }
-        "validation_required" => {
-            if acc.appeal_url.is_some() {
-                format!("{} 仍需完成 Google 验证（已刷新验证链接）", acc.email)
+    let (status_out, msg, return_err) = match fetch_res {
+        Ok(_) => {
+            record_quota_attempt_outcome(state, &acc.email, true, Utc::now().timestamp()).await;
+            acc.tos_checked_at = Some(Utc::now().timestamp());
+            if acc.has_aicode_scope == Some(false) {
+                acc.tos_status = "scope_outdated".to_string();
+                acc.tos_reason = Some(
+                    "缺少新版客户端所需的 aicode 授权权限，请点击「重新登录」补齐".to_string(),
+                );
+                (
+                    "scope_outdated".to_string(),
+                    format!(
+                        "{} 缺少 aicode 授权权限，切入新版客户端会自动退出登录，请点击「重新登录」补齐",
+                        acc.email
+                    ),
+                    None,
+                )
             } else {
-                format!("{} 仍需完成 Google 验证", acc.email)
+                acc.disabled = false;
+                acc.tos_status = "ok".to_string();
+                acc.tos_reason = None;
+                acc.appeal_url = None;
+                (
+                    "ok".to_string(),
+                    format!("复核通过：{} 已恢复可用", acc.email),
+                    None,
+                )
             }
         }
-        "tos_violation" => format!("{} 仍处于服务条款受限状态（TOS_VIOLATION）", acc.email),
-        "auth_expired" => format!("{} 登录凭证已过期，请重新授权登录", acc.email),
-        "scope_outdated" => format!(
-            "{} 缺少 aicode 授权权限，切入新版客户端会自动退出登录，请点击「重新登录」补齐",
-            acc.email
-        ),
-        other => format!("{} 复核完成（状态：{other}）", acc.email),
+        Err(e) => {
+            record_quota_attempt_outcome(state, &acc.email, false, Utc::now().timestamp()).await;
+            match acc.tos_status.as_str() {
+                "validation_required" => {
+                    let text = if acc.appeal_url.is_some() {
+                        format!("{} 仍需完成 Google 验证（已刷新验证链接）", acc.email)
+                    } else {
+                        format!("{} 仍需完成 Google 验证", acc.email)
+                    };
+                    ("validation_required".to_string(), text, None)
+                }
+                "tos_violation" => (
+                    "tos_violation".to_string(),
+                    format!("{} 仍处于服务条款受限状态（TOS_VIOLATION）", acc.email),
+                    None,
+                ),
+                "auth_expired" => (
+                    "auth_expired".to_string(),
+                    format!("{} 登录凭证已过期，请重新授权登录", acc.email),
+                    None,
+                ),
+                _ => (acc.tos_status.clone(), String::new(), Some(e)),
+            }
+        }
     };
 
     {
@@ -1585,6 +1724,10 @@ pub async fn recheck_single_account(
             *slot = acc;
         }
         vault::save_vault(&guard)?;
+    }
+
+    if let Some(err) = return_err {
+        return Err(err);
     }
 
     let st = state.clone();
@@ -1909,8 +2052,6 @@ pub async fn get_fresh_action_links_batch(
     })
 }
 
-const WEEKLY_WARMUP_COOLDOWN_SECS: i64 = 12 * 3600;
-
 /// Only accounts whose 7-day weekly window is untouched (100% full) qualify for weekly warmup.
 /// Intentionally ignores 5h windows so we never over-trigger short windows.
 pub fn is_weekly_warmup_candidate(acc: &AccountRecord, paid_only: bool) -> bool {
@@ -2035,7 +2176,7 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
     );
     if !state.readonly_mode.load(Ordering::Relaxed) {
         crate::runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(8)).await;
             run_hot_quota_check(state_boot).await;
         });
     }
@@ -2063,6 +2204,11 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
             .and_then(|p| std::fs::metadata(p).ok())
             .and_then(|m| m.modified().ok());
 
+        let st_warmup_clear = state.clone();
+        crate::runtime::spawn(async move {
+            tick_weekly_warmup_scheduler(&st_warmup_clear).await;
+        });
+
         let overdue_refresh_attempts: Arc<Mutex<HashMap<String, i64>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let mut tick: u64 = 0;
@@ -2072,18 +2218,12 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
             tick += 1;
 
             let is_readonly = state.readonly_mode.load(Ordering::Relaxed);
-            // Overdue reset-window watch (~10m) & random staggered weekly (7d) warmup every ~32s
+            // Overdue reset-window watch (~10m) for actively running accounts only
             if !is_readonly && tick % 150 == 0 {
                 let st = state.clone();
                 let att = overdue_refresh_attempts.clone();
                 crate::runtime::spawn(async move {
                     refresh_overdue_reset_accounts(st, att).await;
-                });
-            }
-            if !is_readonly && tick % 8 == 0 {
-                let st_w = state.clone();
-                crate::runtime::spawn(async move {
-                    tick_weekly_warmup_scheduler(&st_w).await;
                 });
             }
 
@@ -2118,7 +2258,7 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
                 });
             }
 
-            // Jittered 12-18 minute hot-tier quota watch (zero automatic polling of idle standby accounts)
+            // Jittered 35-55 minute hot-tier quota watch (zero automatic polling of idle standby accounts)
             let now_loop = Utc::now().timestamp();
             if !is_readonly && now_loop >= state.next_hot_quota_check_at.load(Ordering::Relaxed) {
                 state
@@ -2130,19 +2270,20 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
                 });
             }
 
-            // Periodic silent multi-device encrypted sync (1/3/5/15m configurable; silently skips if offline)
+            // Periodic silent multi-device encrypted sync (cloud mode floored at 15m; silently skips if offline)
             {
                 let ps = state.settings.lock().await.peer_sync.clone();
-                let interval_ticks = (ps.auto_sync_interval_mins.max(1) * 15).max(15);
                 let direct_ready = ps.sync_mode != "cloud"
                     && !ps.peer_addr.trim().is_empty()
                     && !ps.peer_sync_code.trim().is_empty();
                 let cloud_ready = ps.sync_mode == "cloud"
                     && !ps.cloud_relay_url.trim().is_empty()
                     && !ps.cloud_sync_code.trim().is_empty();
+                let is_cloud = cloud_ready && ps.sync_mode == "cloud";
+                let min_mins = if is_cloud { 15 } else { 1 };
+                let interval_ticks = (ps.auto_sync_interval_mins.max(min_mins) * 15).max(15);
                 if ps.auto_sync_enabled && (direct_ready || cloud_ready) && tick % interval_ticks == 0 {
                     let st = state.clone();
-                    let is_cloud = cloud_ready && ps.sync_mode == "cloud";
                     let now_sync = Utc::now().timestamp();
                     crate::runtime::spawn(async move {
                         if is_cloud && !crate::peer_sync::should_poll_cloud_relay_auto(&st, now_sync).await {
@@ -2255,14 +2396,16 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
                         }
                     }
                     let mut synced = 0usize;
-                    for (port, csrf, ids) in per_ls {
+                    let mut attempts = 0usize;
+                    'sync_loop: for (port, csrf, ids) in per_ls {
                         for cid in &union_ids {
                             if !ids.contains(cid) {
+                                attempts += 1;
                                 if instances::load_trajectory_on_ls(port, &csrf, cid).await {
                                     synced += 1;
                                 }
-                                if synced >= 5 {
-                                    break;
+                                if attempts >= 5 {
+                                    break 'sync_loop;
                                 }
                             }
                         }
@@ -2278,7 +2421,7 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
             }
 
             // 2. Multi-Factor Verified Quota Auto-Failover with Idle-Point Gate
-            if settings.failover.enabled {
+            if !is_readonly && settings.failover.enabled {
                 let now = Utc::now().timestamp();
                 let active_emails: HashSet<String> = insts
                     .iter()
@@ -2389,6 +2532,10 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
 
                     // Gate 4b: Live Google double-check right before switching (fail-safe on network/EOF error)
                     let recheck_now = Utc::now().timestamp();
+                    let Some(_flight) = try_acquire_account_quota_flight(&state, &cur_email) else {
+                        state.low_quota_strikes.lock().await.remove(&inst.slot_id);
+                        continue;
+                    };
                     if !try_reserve_live_recheck(&state, &cur_email, recheck_now, 300).await {
                         state.low_quota_strikes.lock().await.remove(&inst.slot_id);
                         continue;
@@ -2626,7 +2773,7 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
             }
 
             // 2.6 Auto-Retry on Quota Exhausted via 副窗 CDP (live-verify quota FIRST: retry in-place if transient!)
-            if settings.failover.auto_retry_on_exhausted {
+            if !is_readonly && settings.failover.auto_retry_on_exhausted {
                 let active_emails: HashSet<String> = insts
                     .iter()
                     .filter(|i| i.running)
@@ -2664,6 +2811,9 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
                         // 安全闸门 ②：先向 Google 实时核验当前账号余量，区分「临时并发/网络 429」与「真实配额耗尽」
                         // 强制 5 分钟冷却 + 退避 + 提前消耗限流计数，杜绝 4 秒无限轰炸死循环。
                         let cdp_now = Utc::now().timestamp();
+                        let Some(_flight) = try_acquire_account_quota_flight(&state, &cur_email) else {
+                            continue;
+                        };
                         if !try_reserve_live_recheck(&state, &cur_email, cdp_now, 300).await {
                             continue;
                         }
@@ -3580,5 +3730,21 @@ mod tests {
             seen.insert(secs);
         }
         assert!(seen.len() >= 2, "hot interval should be jittered, not fixed");
+    }
+
+    #[test]
+    fn test_keyring_guard_cooldown_is_300s_and_foreground_stale_is_1800s() {
+        assert_eq!(KEYRING_GUARD_COOLDOWN_SECS, 300);
+        assert_eq!(FOREGROUND_STALE_REFRESH_SECS, 1800);
+    }
+
+    #[test]
+    fn test_in_flight_quota_email_guard_prevents_overlap() {
+        let state = Arc::new(SharedState::new());
+        let g1 = try_acquire_account_quota_flight(&state, "Alice@Example.com");
+        assert!(g1.is_some());
+        assert!(try_acquire_account_quota_flight(&state, "alice@example.com").is_none());
+        drop(g1);
+        assert!(try_acquire_account_quota_flight(&state, "alice@example.com").is_some());
     }
 }

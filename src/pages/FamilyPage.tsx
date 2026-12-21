@@ -311,11 +311,8 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
     loadLocal().then(async (st) => {
       const first = st.groups[0];
       if (first) {
-        // 优先纯读本地磁盘/内存缓存（0 Cloudflare 请求）；仅首次未同步过才发起一次同步
-        const hasCache = await loadCachedBoard(first.group_id, first.member_id, true);
-        if (!hasCache) {
-          syncActiveBoard(first.group_id, first.member_id, true, true);
-        }
+        // 严格只读本地磁盘/内存缓存（打开页面 0 Cloudflare 写入请求；首次未同步由用户主动点「立即同步」）
+        await loadCachedBoard(first.group_id, first.member_id, true);
       }
     });
   }, [loadCachedBoard, loadLocal, syncActiveBoard]);

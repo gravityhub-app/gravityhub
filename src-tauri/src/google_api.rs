@@ -1129,12 +1129,78 @@ struct ModelCoverageResult {
 }
 
 /// Fetch 100% dynamic real-time quota pools directly from Google CloudCode
-/// `loadCodeAssist` + `retrieveUserQuotaSummary` (exact same endpoint & schema as Antigravity 2.0).
-/// For `free-tier` accounts where `retrieveUserQuotaSummary` returns `403 SUBSCRIPTION_REQUIRED`,
-/// gracefully degrades to `fetchAvailableModels` so `plan_tier = "FREE"` and live model quotas persist.
+/// `loadCodeAssist` + `retrieveUserQuotaSummary` + `fetchAvailableModels` (strictly serial, zero burst joins).
+/// When `force_full_metadata` is false, reuses cached `project_id`/`plan_tier`/`model_families` for up to 6 hours
+/// so steady-state hot-account refreshes normally send only 1 read-only POST (`retrieveUserQuotaSummary`).
 pub async fn fetch_account_quota(
     client: &Client,
     acc: &mut AccountRecord,
+) -> Result<QuotaSnapshot, String> {
+    fetch_account_quota_with_options(client, acc, false).await
+}
+
+async fn mild_serial_step_pause() {
+    let ms = {
+        use rand::Rng;
+        rand::thread_rng().gen_range(120..=280u64)
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+}
+
+const METADATA_CACHE_TTL_SECS: i64 = 6 * 3600;
+
+fn should_fetch_load_code_assist(
+    force_full_metadata: bool,
+    cached_project: Option<&str>,
+    prev_updated_at: Option<i64>,
+    now: i64,
+) -> bool {
+    if force_full_metadata {
+        return true;
+    }
+    if cached_project.map(|s| s.trim().is_empty()).unwrap_or(true) {
+        return true;
+    }
+    match prev_updated_at {
+        Some(ts) if ts > 0 && now.saturating_sub(ts) < METADATA_CACHE_TTL_SECS => false,
+        _ => true,
+    }
+}
+
+fn should_fetch_model_coverage(
+    force_full_metadata: bool,
+    degraded_from_403: bool,
+    has_summary: bool,
+    prev_model_count: usize,
+    prev_has_families: bool,
+    prev_updated_at: Option<i64>,
+    now: i64,
+) -> bool {
+    if force_full_metadata || degraded_from_403 || !has_summary {
+        return true;
+    }
+    if prev_model_count == 0 || !prev_has_families {
+        return true;
+    }
+    match prev_updated_at {
+        Some(ts) if ts > 0 && now.saturating_sub(ts) < METADATA_CACHE_TTL_SECS => false,
+        _ => true,
+    }
+}
+
+pub async fn fetch_account_quota_with_options(
+    client: &Client,
+    acc: &mut AccountRecord,
+    force_full_metadata: bool,
+) -> Result<QuotaSnapshot, String> {
+    fetch_account_quota_from_base(client, acc, CLOUDCODE_BASE, force_full_metadata).await
+}
+
+async fn fetch_account_quota_from_base(
+    client: &Client,
+    acc: &mut AccountRecord,
+    base_url: &str,
+    force_full_metadata: bool,
 ) -> Result<QuotaSnapshot, String> {
     let token = match ensure_access_token(client, acc).await {
         Ok(t) => t,
@@ -1153,21 +1219,21 @@ pub async fn fetch_account_quota(
         }
     };
 
-    // 1. Optimize round-trips:
-    // - When an account already has a `project_id` and is NOT known free-tier, issue
-    //   `loadCodeAssist`, `retrieveUserQuotaSummary`, and `fetchAvailableModels` in parallel (1 RTT).
-    // - Otherwise fetch `loadCodeAssist` first so free-tier accounts skip the guaranteed-403 summary call.
+    let now = Utc::now().timestamp();
+    let prev_updated_at = acc.quota.as_ref().map(|q| q.updated_at);
+    let prev_model_count = acc.quota.as_ref().map(|q| q.model_count).unwrap_or(0);
+    let prev_has_families = acc
+        .quota
+        .as_ref()
+        .map(|q| !q.model_families.is_empty())
+        .unwrap_or(false);
+
     let mut plan_tier = acc
         .quota
         .as_ref()
         .map(|q| q.plan_tier.clone())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "FREE".to_string());
-    let cached_known_free = acc
-        .quota
-        .as_ref()
-        .map(|q| crate::models::is_free_plan_tier(&q.plan_tier))
-        .unwrap_or(false);
     let cached_project = acc
         .project_id
         .clone()
@@ -1206,9 +1272,19 @@ pub async fn fetch_account_quota(
         }
     };
 
-    let fetch_load_assist = || async {
-        let resp = client
-            .post(format!("{CLOUDCODE_BASE}/v1internal:loadCodeAssist"))
+    let mut made_cloud_call = false;
+    let need_load_assist = should_fetch_load_code_assist(
+        force_full_metadata,
+        cached_project.as_deref(),
+        prev_updated_at,
+        now,
+    );
+
+    // Step 1 (serial): loadCodeAssist only when forced, missing project_id, or metadata cache > 6h old.
+    if need_load_assist {
+        made_cloud_call = true;
+        if let Ok(resp) = client
+            .post(format!("{base_url}/v1internal:loadCodeAssist"))
             .bearer_auth(&token)
             .header("User-Agent", get_cloudcode_user_agent())
             .json(&json!({
@@ -1218,28 +1294,73 @@ pub async fn fetch_account_quota(
             }))
             .send()
             .await
-            .ok()?;
-        if !resp.status().is_success() {
-            return None;
+        {
+            let status_code = resp.status().as_u16();
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let text = resp.text().await.unwrap_or_default();
+            // Never keep hitting quota/model endpoints after Google signals throttling or temporary overload.
+            if status_code == 429 || status_code == 503 {
+                return Err(match retry_after {
+                    Some(ra) => format!("查询配额被限流 (HTTP {status_code}, Retry-After: {ra})"),
+                    None => format!("查询配额被限流或服务繁忙 (HTTP {status_code})"),
+                });
+            }
+            match classify_tos_probe_response(status_code, &text) {
+                TosProbeOutcome::TosViolation { url } => {
+                    acc.tos_checked_at = Some(now);
+                    acc.tos_status = "tos_violation".to_string();
+                    acc.tos_reason = Some("Google 服务条款违规封禁 (TOS_VIOLATION)".to_string());
+                    if url.is_some() {
+                        acc.appeal_url = url;
+                    }
+                    return Err(format!("查询配额失败 ({status_code} TOS_VIOLATION)"));
+                }
+                TosProbeOutcome::ValidationRequired { url } => {
+                    acc.tos_checked_at = Some(now);
+                    acc.tos_status = "validation_required".to_string();
+                    acc.tos_reason = Some("需要完成 Google 账号身份验证".to_string());
+                    if url.is_some() {
+                        acc.appeal_url = url;
+                    }
+                    return Err(format!("查询配额失败 ({status_code} VALIDATION_REQUIRED)"));
+                }
+                TosProbeOutcome::Ok => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                        parse_load_assist(
+                            &v,
+                            &mut acc.project_id,
+                            &mut raw_user_tier,
+                            &mut raw_tier_for_log,
+                            &mut plan_tier,
+                        );
+                    }
+                }
+                _ => {
+                    if text.contains("VALIDATION_REQUIRED") {
+                        acc.tos_checked_at = Some(now);
+                        acc.tos_status = "validation_required".to_string();
+                        acc.tos_reason = Some("需要完成 Google 账号身份验证".to_string());
+                        if let Some(url) = crate::vault::extract_first_url(&text, None) {
+                            acc.appeal_url = Some(url);
+                        }
+                        return Err(format!("查询配额失败 ({status_code} VALIDATION_REQUIRED)"));
+                    }
+                    if force_full_metadata && (400..500).contains(&status_code) {
+                        let detail = summarize_google_error_body(&text);
+                        return Err(format!("只读状态核验返回异常 (HTTP {status_code}): {detail}"));
+                    }
+                }
+            }
+        } else if force_full_metadata {
+            return Err("只读状态核验网络失败".to_string());
         }
-        resp.json::<Value>().await.ok()
-    };
+    }
 
-    let fetch_summary = |proj: &str| {
-        let proj = proj.to_string();
-        let tok = token.clone();
-        async move {
-            client
-                .post(format!("{CLOUDCODE_BASE}/v1internal:retrieveUserQuotaSummary"))
-                .bearer_auth(&tok)
-                .header("User-Agent", get_cloudcode_user_agent())
-                .json(&json!({ "project": proj }))
-                .send()
-                .await
-        }
-    };
-
-    // 2. Execute quota summary & model coverage requests
     let mut five_h = QuotaWindow {
         remaining_pct: 0.0,
         reset_time: None,
@@ -1263,34 +1384,65 @@ pub async fn fetch_account_quota(
 
     let mut summary_val: Option<Value> = None;
     let mut degraded_from_403 = false;
-    let coverage: ModelCoverageResult;
+    let project_str = acc.project_id.clone().unwrap_or_default();
 
-    if let (Some(ref proj), false) = (&cached_project, cached_known_free) {
-        let (la_opt, sum_res, cov) = tokio::join!(
-            fetch_load_assist(),
-            fetch_summary(proj),
-            fetch_account_model_coverage(client, &token, proj, None)
-        );
-        if let Some(ref v) = la_opt {
-            parse_load_assist(
-                v,
-                &mut acc.project_id,
-                &mut raw_user_tier,
-                &mut raw_tier_for_log,
-                &mut plan_tier,
-            );
+    // Step 2 (serial): retrieveUserQuotaSummary (skipped for confirmed free-tier accounts).
+    if crate::models::is_free_plan_tier(&plan_tier) && (need_load_assist || acc.quota.is_some()) {
+        degraded_from_403 = true;
+        if raw_tier_for_log.is_none() {
+            raw_tier_for_log = Some("free-tier".to_string());
         }
-        let resp = sum_res.map_err(|e| format!("查询配额网络失败: {e}"))?;
+    } else {
+        if made_cloud_call {
+            mild_serial_step_pause().await;
+        }
+        made_cloud_call = true;
+        let resp = client
+            .post(format!("{base_url}/v1internal:retrieveUserQuotaSummary"))
+            .bearer_auth(&token)
+            .header("User-Agent", get_cloudcode_user_agent())
+            .json(&json!({ "project": project_str }))
+            .send()
+            .await
+            .map_err(|e| format!("查询配额网络失败: {e}"))?;
         if !resp.status().is_success() {
             let code = resp.status();
+            let status_u16 = code.as_u16();
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             let txt = resp.text().await.unwrap_or_default();
-            if txt.contains("TOS_VIOLATION") || txt.contains("ACCOUNT_DISABLED") {
-                acc.tos_status = "tos_violation".to_string();
-                acc.tos_reason = Some("Google 服务条款受限 (TOS_VIOLATION)".to_string());
-                acc.tos_checked_at = Some(Utc::now().timestamp());
-                return Err(format!("查询配额失败 ({code})"));
+            if status_u16 == 429 || status_u16 == 503 {
+                return Err(match retry_after {
+                    Some(ra) => format!("查询配额被限流 (HTTP {status_u16}, Retry-After: {ra})"),
+                    None => format!("查询配额被限流或服务繁忙 (HTTP {status_u16})"),
+                });
             }
-            if is_subscription_required_403(code.as_u16(), &txt, &plan_tier) {
+            match classify_tos_probe_response(status_u16, &txt) {
+                TosProbeOutcome::TosViolation { url } => {
+                    acc.tos_status = "tos_violation".to_string();
+                    acc.tos_reason = Some("Google 服务条款受限 (TOS_VIOLATION)".to_string());
+                    acc.tos_checked_at = Some(now);
+                    if url.is_some() {
+                        acc.appeal_url = url;
+                    }
+                    return Err(format!("查询配额失败 ({code})"));
+                }
+                TosProbeOutcome::ValidationRequired { url } => {
+                    acc.tos_status = "validation_required".to_string();
+                    acc.tos_reason = Some("需要完成 Google 账号身份验证".to_string());
+                    acc.tos_checked_at = Some(now);
+                    if url.is_some() {
+                        acc.appeal_url = url;
+                    }
+                    return Err(format!("查询配额失败 ({code})"));
+                }
+                _ => {}
+            }
+            if is_subscription_required_403(status_u16, &txt, &plan_tier) {
                 plan_tier = "FREE".to_string();
                 if raw_tier_for_log.is_none() {
                     raw_tier_for_log = Some("free-tier".to_string());
@@ -1306,70 +1458,40 @@ pub async fn fetch_account_quota(
                 .map_err(|e| format!("解析配额响应失败: {e}"))?;
             summary_val = Some(val);
         }
-        coverage = cov;
-    } else {
-        if let Some(ref v) = fetch_load_assist().await {
-            parse_load_assist(
-                v,
-                &mut acc.project_id,
-                &mut raw_user_tier,
-                &mut raw_tier_for_log,
-                &mut plan_tier,
-            );
-        }
-        let project_str = acc.project_id.clone().unwrap_or_default();
-        if crate::models::is_free_plan_tier(&plan_tier) {
-            // Skip guaranteed-403 retrieveUserQuotaSummary for confirmed free-tier accounts.
-            degraded_from_403 = true;
-            if raw_tier_for_log.is_none() {
-                raw_tier_for_log = Some("free-tier".to_string());
-            }
-            coverage = fetch_account_model_coverage(
-                client,
-                &token,
-                &project_str,
-                raw_user_tier.as_deref(),
-            )
-            .await;
-        } else {
-            let (sum_res, cov) = tokio::join!(
-                fetch_summary(&project_str),
-                fetch_account_model_coverage(
-                    client,
-                    &token,
-                    &project_str,
-                    raw_user_tier.as_deref()
-                )
-            );
-            let resp = sum_res.map_err(|e| format!("查询配额网络失败: {e}"))?;
-            if !resp.status().is_success() {
-                let code = resp.status();
-                let txt = resp.text().await.unwrap_or_default();
-                if txt.contains("TOS_VIOLATION") || txt.contains("ACCOUNT_DISABLED") {
-                    acc.tos_status = "tos_violation".to_string();
-                    acc.tos_reason = Some("Google 服务条款受限 (TOS_VIOLATION)".to_string());
-                    acc.tos_checked_at = Some(Utc::now().timestamp());
-                    return Err(format!("查询配额失败 ({code})"));
-                }
-                if is_subscription_required_403(code.as_u16(), &txt, &plan_tier) {
-                    plan_tier = "FREE".to_string();
-                    if raw_tier_for_log.is_none() {
-                        raw_tier_for_log = Some("free-tier".to_string());
-                    }
-                    degraded_from_403 = true;
-                } else {
-                    return Err(format!("查询配额失败 ({code})"));
-                }
-            } else {
-                let val: Value = resp
-                    .json()
-                    .await
-                    .map_err(|e| format!("解析配额响应失败: {e}"))?;
-                summary_val = Some(val);
-            }
-            coverage = cov;
-        }
     }
+
+    // Step 3 (serial): fetchAvailableModels only when forced, degraded to free-tier, or metadata cache > 6h old.
+    let need_coverage = should_fetch_model_coverage(
+        force_full_metadata,
+        degraded_from_403,
+        summary_val.is_some(),
+        prev_model_count,
+        prev_has_families,
+        prev_updated_at,
+        now,
+    );
+    let coverage: ModelCoverageResult = if need_coverage {
+        if made_cloud_call {
+            mild_serial_step_pause().await;
+        }
+        fetch_account_model_coverage_from_base(
+            client,
+            base_url,
+            &token,
+            &project_str,
+            raw_user_tier.as_deref(),
+        )
+        .await
+    } else {
+        ModelCoverageResult {
+            model_count: 0,
+            recommended_count: 0,
+            model_families: Vec::new(),
+            fallback_pools: Vec::new(),
+            fallback_seven_day: None,
+            fallback_claude: None,
+        }
+    };
 
     let mut dynamic_pools: Vec<NamedQuotaPool> = Vec::new();
 
@@ -1811,14 +1933,17 @@ fn parse_model_coverage_from_root(root: &Value) -> ModelCoverageResult {
 
 /// Dynamically query `v1internal:fetchAvailableModels` for this account to measure real model coverage
 /// (total visible models, recommended models, deduplicated dynamic model families, and free-tier fallback quotas).
-async fn fetch_account_model_coverage(
+/// Only retries without `entitlement.userTier` on HTTP 400/403 (never double-fires on 429/5xx/network errors).
+async fn fetch_account_model_coverage_from_base(
     client: &Client,
+    base_url: &str,
     token: &str,
     project: &str,
     user_tier: Option<&str>,
 ) -> ModelCoverageResult {
     let ua = get_cloudcode_user_agent();
     let mut root_val: Option<Value> = None;
+    let mut allow_fallback = user_tier.is_none();
 
     if let Some(t) = user_tier {
         let req_payload = json!({
@@ -1826,22 +1951,25 @@ async fn fetch_account_model_coverage(
             "entitlement": { "userTier": t }
         });
         if let Ok(resp) = client
-            .post(format!("{CLOUDCODE_BASE}/v1internal:fetchAvailableModels"))
+            .post(format!("{base_url}/v1internal:fetchAvailableModels"))
             .bearer_auth(token)
             .header("User-Agent", ua)
             .json(&req_payload)
             .send()
             .await
         {
+            let status = resp.status().as_u16();
             if resp.status().is_success() {
                 root_val = resp.json::<Value>().await.ok();
+            } else if status == 400 || status == 403 {
+                allow_fallback = true;
             }
         }
     }
 
-    if root_val.is_none() {
+    if root_val.is_none() && allow_fallback {
         if let Ok(resp) = client
-            .post(format!("{CLOUDCODE_BASE}/v1internal:fetchAvailableModels"))
+            .post(format!("{base_url}/v1internal:fetchAvailableModels"))
             .bearer_auth(token)
             .header("User-Agent", ua)
             .json(&json!({ "project": project }))
@@ -1865,58 +1993,6 @@ async fn fetch_account_model_coverage(
             fallback_claude: None,
         },
     }
-}
-
-/// Dynamically discover lightweight Flash models from Google's `fetchAvailableModels` endpoint
-/// so weekly warmup never relies on hardcoded model names that may be deprecated or renamed.
-async fn discover_lightweight_models(
-    client: &Client,
-    token: &str,
-    project: &str,
-) -> Vec<String> {
-    let mut found: Vec<String> = Vec::new();
-    if let Ok(resp) = client
-        .post(format!("{CLOUDCODE_BASE}/v1internal:fetchAvailableModels"))
-        .bearer_auth(token)
-        .header("User-Agent", get_cloudcode_user_agent())
-        .json(&json!({ "project": project }))
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            if let Ok(v) = resp.json::<Value>().await {
-                if let Some(models_obj) = v.get("models").and_then(|m| m.as_object()) {
-                    let mut flash_candidates: Vec<String> = Vec::new();
-                    let mut other_gemini: Vec<String> = Vec::new();
-                    for (id, meta) in models_obj {
-                        let low = id.to_lowercase();
-                        if !low.contains("gemini") {
-                            continue;
-                        }
-                        let is_recommended = meta
-                            .get("isInternal")
-                            .and_then(|b| b.as_bool())
-                            .map(|internal| !internal)
-                            .unwrap_or(true);
-                        if !is_recommended {
-                            continue;
-                        }
-                        if low.contains("flash") {
-                            flash_candidates.push(id.clone());
-                        } else if low.contains("low") || low.contains("lite") {
-                            other_gemini.push(id.clone());
-                        }
-                    }
-                    // Prefer newest flash versions first (reverse lexicographical puts 3.8 / 3 before 2.5)
-                    flash_candidates.sort_by(|a, b| b.cmp(a));
-                    other_gemini.sort_by(|a, b| b.cmp(a));
-                    found.extend(flash_candidates.into_iter().take(3));
-                    found.extend(other_gemini.into_iter().take(2));
-                }
-            }
-        }
-    }
-    found
 }
 
 pub(crate) fn parse_google_403_tos_info(body: &str) -> (bool, Option<String>, Option<String>) {
@@ -2786,5 +2862,140 @@ mod tests {
         assert!(ua.starts_with("antigravity/"), "unexpected UA: {ua}");
         assert!(!ua.contains("/hub/"), "UA must not leak third-party hub tag: {ua}");
         assert!(ua.contains("aidev_client; os_type="), "unexpected UA: {ua}");
+    }
+
+    #[tokio::test]
+    async fn test_fetch_account_quota_serial_single_call_and_early_abort() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let mode = Arc::new(AtomicUsize::new(0)); // 0 = ok summary, 1 = tos_violation on loadCodeAssist
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls_srv = calls.clone();
+        let mode_srv = mode.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls_s = calls_srv.clone();
+                let mode_s = mode_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                    calls_s.lock().unwrap().push(path.clone());
+
+                    let (status, body) = if mode_s.load(Ordering::Relaxed) == 1
+                        && path.contains("loadCodeAssist")
+                    {
+                        (
+                            "403 Forbidden",
+                            r#"{"error":{"code":403,"message":"TOS_VIOLATION","details":[{"reason":"TOS_VIOLATION","metadata":{"appeal_url":"https://forms.gle/test"}}]}}"#,
+                        )
+                    } else if mode_s.load(Ordering::Relaxed) == 2
+                        && path.contains("loadCodeAssist")
+                    {
+                        ("429 Too Many Requests", r#"{"error":{"code":429,"message":"RATE_LIMITED"}}"#)
+                    } else if path.contains("retrieveUserQuotaSummary") {
+                        (
+                            "200 OK",
+                            r#"{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.8,"resetTime":"2026-12-22T00:00:00Z"}]}]}"#,
+                        )
+                    } else {
+                        ("200 OK", r#"{"cloudaicompanionProject":"proj-1","paidTier":{"id":"pro"}}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let now = Utc::now().timestamp();
+        let mut acc = AccountRecord {
+            email: "cached@example.com".to_string(),
+            refresh_token: "1//dummy".to_string(),
+            access_token: Some("ya29.fresh".to_string()),
+            id_token: None,
+            expiry: Some(
+                (Utc::now() + Duration::seconds(3600))
+                    .format("%Y-%m-%dT%H:%M:%SZ")
+                    .to_string(),
+            ),
+            has_aicode_scope: Some(true),
+            project_id: Some("proj-1".to_string()),
+            label: None,
+            source: "test".to_string(),
+            disabled: false,
+            tos_status: "ok".to_string(),
+            tos_reason: None,
+            appeal_url: None,
+            tos_checked_at: Some(now),
+            quota: Some(QuotaSnapshot {
+                plan_tier: "PRO".to_string(),
+                model_count: 5,
+                recommended_count: 3,
+                model_families: vec!["Gemini 4 Neon".to_string()],
+                updated_at: now - 60,
+                ..Default::default()
+            }),
+            totp_secret: None,
+            backup_codes: None,
+            proxy_url: None,
+            added_at: now - 1000,
+        };
+
+        let base = format!("http://{addr}");
+        let snap = fetch_account_quota_from_base(&client, &mut acc, &base, false)
+            .await
+            .unwrap();
+        assert_eq!(snap.model_count, 5);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["/v1internal:retrieveUserQuotaSummary".to_string()],
+            "steady-state refresh must issue only 1 POST"
+        );
+
+        // Forced full metadata check hitting TOS_VIOLATION on loadCodeAssist must abort immediately (1 POST only)
+        calls.lock().unwrap().clear();
+        mode.store(1, Ordering::Relaxed);
+        let err = fetch_account_quota_from_base(&client, &mut acc, &base, true)
+            .await
+            .unwrap_err();
+        assert!(err.contains("TOS_VIOLATION"));
+        assert_eq!(acc.tos_status, "tos_violation");
+        assert_eq!(acc.appeal_url.as_deref(), Some("https://forms.gle/test"));
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["/v1internal:loadCodeAssist".to_string()],
+            "TOS_VIOLATION on loadCodeAssist must abort without sending subsequent calls"
+        );
+
+        // Forced full metadata check hitting HTTP 429 on loadCodeAssist must abort immediately (1 POST only)
+        calls.lock().unwrap().clear();
+        mode.store(2, Ordering::Relaxed);
+        let err429 = fetch_account_quota_from_base(&client, &mut acc, &base, true)
+            .await
+            .unwrap_err();
+        assert!(err429.contains("429"));
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["/v1internal:loadCodeAssist".to_string()],
+            "HTTP 429 on loadCodeAssist must abort without sending subsequent calls"
+        );
+
+        server.abort();
     }
 }

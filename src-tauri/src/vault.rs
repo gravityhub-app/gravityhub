@@ -737,6 +737,7 @@ pub fn apply_legacy_candidates_and_collect_tombstoned(
 
 /// Apply live-probe outcomes for previously deleted candidates:
 /// only candidates whose live probe succeeded (`"ok"`) clear their tombstone and re-enter the vault.
+#[cfg(test)]
 pub fn apply_probed_tombstone_revivals(
     vault: &mut VaultData,
     probed: Vec<(AccountRecord, bool)>,
@@ -764,21 +765,18 @@ pub fn apply_probed_tombstone_revivals(
     (revived, skipped_deleted_invalid, revived_emails)
 }
 
-/// Manual one-click migration with live auto-revival for previously deleted accounts:
+/// Manual one-click migration with zero automatic Google probes against deleted tombstones:
 /// - New accounts are imported immediately;
-/// - Accounts in `deleted_emails` are live-probed with a minimal 1-token request:
-///   if Google confirms `"ok"`, their tombstone is cleared, live quota is fetched, and they auto-revive;
-///   if still banned / validation_required / auth_expired, they stay out of the vault.
+/// - Accounts in `deleted_emails` are skipped cleanly without outbound Google requests
+///   (if a user wants to restore one, they should explicitly re-login or re-import it).
 pub async fn migrate_from_legacy_sources_with_revive(
     state: &std::sync::Arc<crate::daemon::SharedState>,
 ) -> Result<MigrationResult, String> {
-    use futures_util::stream::{self, StreamExt};
-
     let (found, sources, mut details) = tokio::task::spawn_blocking(scan_legacy_sources)
         .await
         .map_err(|e| format!("扫描本地账号源失败: {e}"))?;
 
-    let (mut imported, skipped, tombstoned_candidates) = {
+    let (imported, skipped, tombstoned_candidates) = {
         let mut guard = state.vault.lock().await;
         let res = apply_legacy_candidates_and_collect_tombstoned(&mut guard, found);
         if res.0 > 0 {
@@ -787,50 +785,13 @@ pub async fn migrate_from_legacy_sources_with_revive(
         res
     };
 
-    let mut revived = 0usize;
-    let mut skipped_deleted_invalid = 0usize;
-    let mut revived_emails: Vec<String> = Vec::new();
+    let revived = 0usize;
+    let skipped_deleted_invalid = tombstoned_candidates.len();
+    let revived_emails: Vec<String> = Vec::new();
 
-    if !tombstoned_candidates.is_empty() {
-        let probed: Vec<(AccountRecord, bool)> = stream::iter(tombstoned_candidates)
-            .map(|mut rec| async move {
-                let Ok(cli) = crate::google_api::build_http_client_for_account(&rec) else {
-                    return (rec, false);
-                };
-                match crate::google_api::fetch_account_quota(&cli, &mut rec).await {
-                    Ok(_) if rec.is_schedulable() => {
-                        rec.disabled = false;
-                        (rec, true)
-                    }
-                    _ => (rec, false),
-                }
-            })
-            .buffer_unordered(4)
-            .collect()
-            .await;
-
-        let mut guard = state.vault.lock().await;
-        let (rev_cnt, inv_cnt, rev_list) = apply_probed_tombstone_revivals(&mut guard, probed);
-        revived = rev_cnt;
-        skipped_deleted_invalid = inv_cnt;
-        revived_emails = rev_list;
-        imported += revived;
-        if revived > 0 {
-            save_vault(&guard)?;
-        }
-    }
-
-    if revived > 0 {
-        details.push(format!(
-            "已对曾移除账号执行只读配额体检，自动复原 {} 个可用账号：{}",
-            revived,
-            revived_emails.join(", ")
-        ));
-    }
     if skipped_deleted_invalid > 0 {
         details.push(format!(
-            "已跳过 {} 个曾移除且当前仍不可用的账号",
-            skipped_deleted_invalid
+            "已跳过 {skipped_deleted_invalid} 个曾手动移除的历史账号（为防风控不再自动探测，如需恢复请手动重新登录或导入）"
         ));
     }
 

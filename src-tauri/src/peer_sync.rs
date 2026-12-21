@@ -33,8 +33,34 @@ static CLOUD_LAST_UPLOAD_SIG: Lazy<Mutex<HashMap<String, String>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 static CLOUD_IDLE_WATERMARK: Lazy<Mutex<HashMap<String, (i64, String)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+static CLOUD_LAST_UPLOAD_AT: Lazy<Mutex<HashMap<String, i64>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+static CLOUD_SYNC_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
 
 const CLOUD_IDLE_POLL_INTERVAL_SECS: i64 = 1800;
+const CLOUD_MIN_AUTO_UPLOAD_INTERVAL_SECS: i64 = 900;
+
+fn should_skip_cloud_upload(
+    force_full_usage: bool,
+    has_self_slot: bool,
+    prev_sig: Option<&str>,
+    local_sig: &str,
+    last_upload_at: Option<i64>,
+    now: i64,
+) -> Option<&'static str> {
+    if force_full_usage || !has_self_slot {
+        return None;
+    }
+    if prev_sig == Some(local_sig) {
+        return Some("本机无新变化（跳过重复上传）");
+    }
+    if let Some(last_ts) = last_upload_at {
+        if last_ts > 0 && now.saturating_sub(last_ts) < CLOUD_MIN_AUTO_UPLOAD_INTERVAL_SECS {
+            return Some("距上次云端上传未满 15 分钟（保护 KV 免费写入额度，稍后自动汇总上传）");
+        }
+    }
+    None
+}
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -632,6 +658,9 @@ pub async fn run_cloud_relay_sync(
     state: &Arc<SharedState>,
     force_full_usage: bool,
 ) -> Result<String, String> {
+    let Ok(_sync_guard) = CLOUD_SYNC_LOCK.try_lock() else {
+        return Ok("云端同步已在执行中，已合并跳过重复请求".to_string());
+    };
     let (cfg, device_id) = {
         let mut settings = state.settings.lock().await;
         let mut dirty = false;
@@ -784,22 +813,36 @@ pub async fn run_cloud_relay_sync(
     let total_local_events = local_usage.events.len();
     let total_local_accounts = local_accounts.len();
     let max_ev_ts = local_usage.events.iter().map(|e| e.1).max().unwrap_or(0);
-    let acc_sig = compute_accounts_sig(&local_accounts, &local_deleted);
+    // Keep account signature identical to `should_poll_cloud_relay_auto` when account sync is disabled.
+    let acc_sig = if cfg.sync_accounts {
+        compute_accounts_sig(&local_accounts, &local_deleted)
+    } else {
+        String::new()
+    };
     let local_sig = format!("{acc_sig}|{total_local_accounts}|{total_local_events}|{max_ev_ts}");
     let self_sig_key = format!("{bucket_id}:{device_id}");
 
-    let skip_upload = !force_full_usage
-        && has_self_slot
-        && CLOUD_LAST_UPLOAD_SIG
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&self_sig_key).cloned())
-            .as_deref()
-            == Some(local_sig.as_str());
-
     let now = Utc::now().timestamp();
-    let upload_note = if skip_upload {
-        "本机无新变化（跳过重复上传）".to_string()
+    let prev_sig = CLOUD_LAST_UPLOAD_SIG
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&self_sig_key).cloned());
+    let last_upload_at = CLOUD_LAST_UPLOAD_AT
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&self_sig_key).copied());
+
+    let skip_reason = should_skip_cloud_upload(
+        force_full_usage,
+        has_self_slot,
+        prev_sig.as_deref(),
+        &local_sig,
+        last_upload_at,
+        now,
+    );
+
+    let upload_note = if let Some(reason) = skip_reason {
+        reason.to_string()
     } else {
         let out_snap = CloudDeviceSnapshot {
             device_id: device_id.clone(),
@@ -826,6 +869,9 @@ pub async fn run_cloud_relay_sync(
         }
         if let Ok(mut map) = CLOUD_LAST_UPLOAD_SIG.lock() {
             map.insert(self_sig_key.clone(), local_sig);
+        }
+        if let Ok(mut ts_map) = CLOUD_LAST_UPLOAD_AT.lock() {
+            ts_map.insert(self_sig_key.clone(), now);
         }
         format!("已上传加密快照 ({upload_kb:.1} KB)")
     };
@@ -1014,4 +1060,23 @@ pub async fn run_peer_bidirectional_sync(
     ));
 
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cloud_relay_auto_upload_min_interval_guard() {
+        assert_eq!(CLOUD_MIN_AUTO_UPLOAD_INTERVAL_SECS, 900);
+        // Same signature -> always skipped when not forced and slot exists
+        assert!(should_skip_cloud_upload(false, true, Some("sig1"), "sig1", Some(100), 5000).is_some());
+        // Different signature within 15m -> skipped to protect Cloudflare KV write quota
+        assert!(should_skip_cloud_upload(false, true, Some("sig1"), "sig2", Some(1000), 1500).is_some());
+        // Different signature after 15m -> allowed
+        assert!(should_skip_cloud_upload(false, true, Some("sig1"), "sig2", Some(1000), 1900).is_none());
+        // Missing cloud slot or forced manual full sync -> always allowed
+        assert!(should_skip_cloud_upload(false, false, Some("sig1"), "sig1", Some(1000), 1005).is_none());
+        assert!(should_skip_cloud_upload(true, true, Some("sig1"), "sig1", Some(1000), 1005).is_none());
+    }
 }

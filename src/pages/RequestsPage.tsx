@@ -189,8 +189,9 @@ export function RequestsPage({
   useEffect(() => {
     if (!liveFollow) return;
     const timer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
       load(search, modelFilter, limit, true, dayFilter, accountFilter, windowRange);
-    }, 5000);
+    }, 8000);
     return () => window.clearInterval(timer);
   }, [liveFollow, search, modelFilter, limit, dayFilter, accountFilter, windowRange]);
 
@@ -234,7 +235,7 @@ export function RequestsPage({
                 opacity: liveFollow ? 1 : 0.35,
               }}
             />
-            <span>{liveFollow ? '每 5 秒实时跟进' : '已暂停自动刷新'}</span>
+            <span>{liveFollow ? '每 8 秒实时跟进' : '已暂停自动刷新'}</span>
           </span>
         </div>
 

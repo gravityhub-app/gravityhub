@@ -6,10 +6,14 @@ use crate::vault;
 use chrono::Utc;
 use flate2::read::GzDecoder;
 use futures_util::StreamExt;
+use once_cell::sync::Lazy;
 use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
+
+static LAST_FETCHED_MANIFEST: Lazy<StdMutex<Option<(String, i64, UpdateManifest)>>> =
+    Lazy::new(|| StdMutex::new(None));
 
 pub fn current_app_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -30,6 +34,16 @@ pub fn current_platform_key() -> String {
 
 pub fn builtin_changelog() -> Vec<ReleaseChangelogEntry> {
     vec![
+        ReleaseChangelogEntry {
+            version: "0.4.1".to_string(),
+            published_at: "2026-12-21".to_string(),
+            title: "Eliminate Outbound Bursts, Duplicate Checks, Failure Loops & Hidden Polling".to_string(),
+            notes: vec![
+                "Fixed Primary Keyring Guard failure loop: stamped 5m cooldown BEFORE Google OAuth refresh and wired failure backoff so refresh errors can never retry every 4 seconds".to_string(),
+                "De-bursted and deduplicated CloudCode calls: converted `fetch_account_quota` from 3-way parallel `tokio::join!` to strictly serial single-call steady-state refresh (6h metadata cache TTL, immediate abort on TOS/validation errors), merged `recheck_single_account` from 5 POSTs to 1 serial pass with 15s debounce, and removed 4-way concurrent Google probes on deleted tombstones during legacy migration".to_string(),
+                "Tightened locks & polling: guarded `run_hot_quota_check`, `refresh_overdue_reset_accounts`, and `probe_all_tos` with `full_quota_refresh_lock` plus cross-entrypoint per-account in-flight deduplication; aborted quota chains immediately on HTTP 429/503 with `Retry-After` preservation; enforced `--readonly` across keyring-heal/failover/CDP-retry; aligned foreground-focus refresh cooldown to 30m; skipped post-add/OAuth duplicate follow-up fetches when quota is already fresh or non-schedulable; made Family board opening read-only with in-flight guard and budget tracking; added 15m auto-upload floor and single-flight lock for Cloudflare KV relay; scoped updater bearer tokens strictly to manifest origin and reused recent authoritative manifests with SHA-256 intact; paused hidden-tab/popover frontend intervals and relaxed tray tooltip/usage/requests timers".to_string(),
+            ],
+        },
         ReleaseChangelogEntry {
             version: "0.4.0".to_string(),
             published_at: "2026-12-21".to_string(),
@@ -402,6 +416,9 @@ pub async fn check_for_updates(
     };
 
     let now = Utc::now().timestamp();
+    if let Ok(mut cache) = LAST_FETCHED_MANIFEST.lock() {
+        *cache = Some((manifest_url.clone(), now, manifest.clone()));
+    }
     let current = current_app_version().to_string();
     let platform = current_platform_key();
     let latest_clean = manifest.version.trim().trim_start_matches(['v', 'V']).to_string();
@@ -529,6 +546,21 @@ fn verify_executable_magic(bytes_head: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn extract_url_origin(raw: &str) -> Option<(String, String, u16)> {
+    let parsed = reqwest::Url::parse(raw.trim()).ok()?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port_or_known_default()?;
+    Some((scheme, host, port))
+}
+
+fn should_attach_auth_token_for_artifact(manifest_url: &str, artifact_url: &str) -> bool {
+    match (extract_url_origin(manifest_url), extract_url_origin(artifact_url)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// Download, SHA-256 verify, stage into `<exe>.new`, and atomically relaunch in-place.
 /// When `silent_background` is true, keeps the app hidden in tray if it wasn't focused/visible.
 pub async fn download_and_install_update(
@@ -539,7 +571,6 @@ pub async fn download_and_install_update(
         return Err("更新安装正在进行中，请稍候...".to_string());
     };
 
-    // Refresh manifest right before downloading so SHA-256 and URL are authoritative
     let (manifest_url, auth_token) = {
         let s = state.settings.lock().await;
         (
@@ -552,22 +583,40 @@ pub async fn download_and_install_update(
     }
 
     let client = build_updater_http_client(300);
-    let mut m_req = client
-        .get(&manifest_url)
-        .header("Cache-Control", "no-cache")
-        .header("Pragma", "no-cache");
-    if let Some(tok) = auth_token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        m_req = m_req.bearer_auth(tok);
-    }
-    let manifest: UpdateManifest = m_req
-        .send()
-        .await
-        .map_err(|e| format!("拉取更新清单失败: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("更新清单响应错误: {e}"))?
-        .json()
-        .await
-        .map_err(|e| format!("解析更新清单失败: {e}"))?;
+    // Reuse the full authoritative manifest (preserving artifact SHA-256) if freshly fetched within 120s.
+    let now_ts = Utc::now().timestamp();
+    let cached_manifest = LAST_FETCHED_MANIFEST
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|(u, ts, _)| u == &manifest_url && now_ts.saturating_sub(*ts) < 120)
+        .map(|(_, _, m)| m);
+
+    let manifest: UpdateManifest = match cached_manifest {
+        Some(m) => m,
+        None => {
+            let mut m_req = client
+                .get(&manifest_url)
+                .header("Cache-Control", "no-cache")
+                .header("Pragma", "no-cache");
+            if let Some(tok) = auth_token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                m_req = m_req.bearer_auth(tok);
+            }
+            let fetched: UpdateManifest = m_req
+                .send()
+                .await
+                .map_err(|e| format!("拉取更新清单失败: {e}"))?
+                .error_for_status()
+                .map_err(|e| format!("更新清单响应错误: {e}"))?
+                .json()
+                .await
+                .map_err(|e| format!("解析更新清单失败: {e}"))?;
+            if let Ok(mut cache) = LAST_FETCHED_MANIFEST.lock() {
+                *cache = Some((manifest_url.clone(), now_ts, fetched.clone()));
+            }
+            fetched
+        }
+    };
 
     let latest_clean = manifest.version.trim().trim_start_matches(['v', 'V']).to_string();
     if !is_newer_version(&latest_clean, current_app_version()) {
@@ -606,8 +655,10 @@ pub async fn download_and_install_update(
     let mut d_req = client
         .get(&artifact.url)
         .header("Accept-Encoding", "identity");
-    if let Some(tok) = auth_token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        d_req = d_req.bearer_auth(tok);
+    if should_attach_auth_token_for_artifact(&manifest_url, &artifact.url) {
+        if let Some(tok) = auth_token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            d_req = d_req.bearer_auth(tok);
+        }
     }
     let resp = d_req
         .send()
@@ -919,5 +970,25 @@ mod tests {
             resolve_effective_manifest_url("  https://custom.example/latest.json  "),
             "https://custom.example/latest.json"
         );
+    }
+
+    #[test]
+    fn test_updater_auth_token_same_origin_only() {
+        assert!(should_attach_auth_token_for_artifact(
+            "https://updates.example.com/gravityhub/latest.json",
+            "https://updates.example.com/releases/app.exe.gz"
+        ));
+        assert!(!should_attach_auth_token_for_artifact(
+            "https://updates.example.com/gravityhub/latest.json",
+            "https://cdn.other.example/releases/app.exe.gz"
+        ));
+        assert!(!should_attach_auth_token_for_artifact(
+            "https://updates.example.com:8443/latest.json",
+            "https://updates.example.com/app.exe.gz"
+        ));
+        assert!(!should_attach_auth_token_for_artifact(
+            "https://updates.example.com/latest.json",
+            "http://updates.example.com/app.exe.gz"
+        ));
     }
 }

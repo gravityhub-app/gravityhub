@@ -156,6 +156,26 @@ static GROUP_SYNC_GUARDS: Lazy<RwLock<HashMap<String, GroupSyncGuard>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
 static SYNC_BUDGET_CACHE: Lazy<RwLock<HashMap<String, Vec<i64>>>> =
     Lazy::new(|| RwLock::new(load_sync_budget_from_disk()));
+static IN_FLIGHT_FAMILY_SYNCS: Lazy<RwLock<std::collections::HashSet<String>>> =
+    Lazy::new(|| RwLock::new(std::collections::HashSet::new()));
+
+struct FamilySyncFlightGuard(String);
+impl Drop for FamilySyncFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = IN_FLIGHT_FAMILY_SYNCS.write() {
+            set.remove(&self.0);
+        }
+    }
+}
+
+fn try_acquire_family_sync_flight(key: &str) -> Option<FamilySyncFlightGuard> {
+    let mut set = IN_FLIGHT_FAMILY_SYNCS.write().ok()?;
+    if set.insert(key.to_string()) {
+        Some(FamilySyncFlightGuard(key.to_string()))
+    } else {
+        None
+    }
+}
 
 fn bucket_watermark(b: &FamilyHourlyBucketRow) -> BucketWatermark {
     (
@@ -1289,6 +1309,13 @@ async fn sync_group_internal(
     let cache_key = profile_cache_key(&profile.group_id, &profile.member_id);
     let now_pre = Utc::now().timestamp();
 
+    let Some(_flight_guard) = try_acquire_family_sync_flight(&cache_key) else {
+        if let Some(cached) = get_cached_board_for_profile(&profile.group_id, Some(&profile.member_id)) {
+            return Ok(cached);
+        }
+        return Err("当前家庭组同步正在进行中，请稍候".to_string());
+    };
+
     if manual {
         let guard_opt = GROUP_SYNC_GUARDS
             .read()
@@ -1336,6 +1363,9 @@ async fn sync_group_internal(
             record_sync_budget_timestamp(&mut bm, &cache_key, now_pre);
             save_sync_budget_to_disk(&bm);
         }
+    } else if let Ok(mut bm) = SYNC_BUDGET_CACHE.write() {
+        record_sync_budget_timestamp(&mut bm, &cache_key, now_pre);
+        save_sync_budget_to_disk(&bm);
     }
 
     let report_res = post_family_json(

@@ -137,7 +137,11 @@ pub(crate) async fn import_pasted_accounts_core(
     }
 
     if !to_save.is_empty() {
-        let new_emails: Vec<String> = to_save.iter().map(|r| r.email.clone()).collect();
+        let missing_quota_emails: Vec<String> = to_save
+            .iter()
+            .filter(|r| r.quota.is_none() && r.is_schedulable())
+            .map(|r| r.email.clone())
+            .collect();
         let mut guard = state.vault.lock().await;
         for rec in to_save {
             vault::clear_deleted_tombstone(&mut guard, &rec.email);
@@ -145,10 +149,12 @@ pub(crate) async fn import_pasted_accounts_core(
         }
         vault::save_vault(&guard)?;
 
-        let st = state.clone();
-        crate::runtime::spawn(async move {
-            daemon::run_silent_tos_and_quota_check_for_emails(st, new_emails).await;
-        });
+        if !missing_quota_emails.is_empty() {
+            let st = state.clone();
+            crate::runtime::spawn(async move {
+                daemon::run_silent_tos_and_quota_check_for_emails(st, missing_quota_emails).await;
+            });
+        }
     }
 
     let summary = format!("导入核验完成：新增 {added} 个，更新 {updated} 个，失败 {failed} 个");

@@ -402,7 +402,7 @@ export const EXACT_EN: Record<string, string> = {
   '历史快照': 'Historical Snapshot',
   '暂无统计数据，点击右上角「同步最新」更新记录。': 'No usage data yet. Click "Sync Latest" above to scan records.',
   '当前周期暂无账号消耗记录': 'No account usage recorded in this cycle yet',
-  '每 5 秒实时跟进': 'Live 5s Polling',
+  '每 8 秒实时跟进': 'Live 8s Polling',
   '暂停': 'Pause',
   '实时': 'Live',
   '暂停 5 秒自动刷新': 'Pause 5s auto-refresh',

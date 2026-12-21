@@ -2,6 +2,14 @@
 
 All notable changes to GravityHub will be documented in this file.
 
+## [0.4.1] - 2026-12-21
+
+### Fixed & Hardened
+- **Primary Keyring Guard Failure Loop Fix**: Raised `KEYRING_GUARD_COOLDOWN_SECS` to 300s (5m), stamped cooldown before any Google OAuth refresh, and enforced exponential failure backoff so network/revoked errors can never spin in a 4s retry loop.
+- **Strictly Serial & Deduplicated CloudCode Requests**: Replaced 3-way parallel `tokio::join!` inside `fetch_account_quota` with serial execution and 6h caching for `loadCodeAssist`/`fetchAvailableModels` (steady-state refresh sends only 1 read-only `retrieveUserQuotaSummary` POST, aborts immediately on `TOS_VIOLATION`/`VALIDATION_REQUIRED`, and stops `fetchAvailableModels` from double-firing on 429/5xx). Merged `recheck_single_account` from 5 POSTs into a single serial pass with 15s debounce.
+- **Zero Tombstone Probing & Duplicate Follow-up Elimination**: Removed 4-way concurrent Google probing of deleted tombstone accounts during legacy migration; skipped follow-up background fetches right after account add/OAuth/paste import when quota is already fresh.
+- **Global Single-Flight Locks, Safety Gates & Lower Idle Overhead**: Guarded `run_hot_quota_check`, `refresh_overdue_reset_accounts`, and `probe_all_tos` with `full_quota_refresh_lock` plus cross-entrypoint per-account in-flight deduplication; aborted quota chains immediately on HTTP 429/503 with `Retry-After` preservation; enforced `--readonly` across keyring-heal/failover/CDP-retry; aligned `FOREGROUND_STALE_REFRESH_SECS` to 1800s (30m); made Family board opening read-only with in-flight guard and budget tracking; added 15m auto-upload floor, single-flight lock, and fixed usage-only watermark matching for Cloudflare KV relay; scoped updater bearer tokens strictly to manifest origin and reused recent authoritative manifests with SHA-256 intact; paused hidden-tab/popover timers in `TrayPopover`, `UsagePage`, and `RequestsPage`, and relaxed tray tooltip/CLI status polling.
+
 ## [0.4.0] - 2026-12-21
 
 ### Security & Hardening
