@@ -29,7 +29,6 @@ import {
   Settings,
   ShieldCheck,
   Sparkles,
-  Timer,
 } from 'lucide-react';
 import { api } from '../api';
 import { useI18n } from '../i18n';
@@ -43,7 +42,6 @@ import type {
   PeerSyncSettings,
   UpdateSettings,
   UpdateStatus,
-  WeeklyWarmupSettings,
 } from '../types';
 
 const DEFAULT_UPDATE_SETTINGS: UpdateSettings = {
@@ -52,15 +50,6 @@ const DEFAULT_UPDATE_SETTINGS: UpdateSettings = {
   manifest_url: '',
   auth_token: null,
   last_checked_at: null,
-};
-
-const DEFAULT_WEEKLY_WARMUP: WeeklyWarmupSettings = {
-  enabled: false,
-  min_interval_mins: 8,
-  max_interval_mins: 25,
-  paid_only: true,
-  last_triggered_at: null,
-  last_summary: null,
 };
 
 const DEFAULT_PEER_SYNC: PeerSyncSettings = {
@@ -92,7 +81,6 @@ interface SettingsPageProps {
   onAccountsImported: (summary: string) => Promise<void> | void;
   onUpdateSettings: (next: AppSettings) => Promise<void> | void;
   onRunPeerSync: (forceFullUsage?: boolean) => Promise<void> | void;
-  onTriggerWeeklyWarmup: () => Promise<void> | void;
   onSyncSsh: () => void;
   onOpenGuide: () => void;
   updateStatus?: UpdateStatus | null;
@@ -111,7 +99,6 @@ export function SettingsPage({
   onAccountsImported,
   onUpdateSettings,
   onRunPeerSync,
-  onTriggerWeeklyWarmup,
   onSyncSsh,
   onOpenGuide,
   updateStatus,
@@ -130,7 +117,6 @@ export function SettingsPage({
   const [draft, setDraft] = useState<AppSettings>({
     ...snapshot.settings,
     peer_sync: { ...DEFAULT_PEER_SYNC, ...(snapshot.settings.peer_sync || {}) },
-    weekly_warmup: { ...DEFAULT_WEEKLY_WARMUP, ...(snapshot.settings.weekly_warmup || {}) },
     update: { ...DEFAULT_UPDATE_SETTINGS, ...(snapshot.settings.update || {}) },
   });
   const [localSyncInfo, setLocalSyncInfo] = useState<LocalSyncInfo | null>(null);
@@ -161,7 +147,6 @@ export function SettingsPage({
   }, []);
 
   const peerSync = draft.peer_sync || DEFAULT_PEER_SYNC;
-  const weeklyWarmup = draft.weekly_warmup || DEFAULT_WEEKLY_WARMUP;
   const updateCfg = draft.update || DEFAULT_UPDATE_SETTINGS;
   const updateUpdateCfg = (patch: Partial<UpdateSettings>) => {
     setDraft((cur) => ({
@@ -183,27 +168,6 @@ export function SettingsPage({
       }));
     }
   }, [snapshot.settings.update?.silent_auto_install, snapshot.settings.update?.auto_check]);
-  const warmupRuntime = snapshot.weekly_warmup_runtime;
-  const updateWeeklyWarmup = (patch: Partial<WeeklyWarmupSettings>) => {
-    setDraft((cur) => ({
-      ...cur,
-      weekly_warmup: {
-        ...DEFAULT_WEEKLY_WARMUP,
-        ...(cur.weekly_warmup || {}),
-        ...patch,
-      },
-    }));
-  };
-  const nextWarmupLabel = (() => {
-    if (!weeklyWarmup.enabled) return '未开启自动随机错峰';
-    if (!warmupRuntime?.next_trigger_at || !warmupRuntime?.next_target_email) {
-      return warmupRuntime && warmupRuntime.pending_count === 0
-        ? '全部周额度均已启动倒计时，无需激活'
-        : '正在随机抽签排期（约 30 秒内生成下次计划）';
-    }
-    const mins = Math.max(1, Math.round((warmupRuntime.next_trigger_at - Date.now() / 1000) / 60));
-    return `下次随机激活：约 ${mins} 分钟后 · ${warmupRuntime.next_target_email}`;
-  })();
   const updatePeerSync = (patch: Partial<PeerSyncSettings>) => {
     setDraft((cur) => ({
       ...cur,
@@ -1301,169 +1265,6 @@ export function SettingsPage({
               </div>
             </div>
           )}
-        </div>
-      </section>
-      {/* 3.5 Weekly (7d) Staggered Random Auto-Warmup */}
-      <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <div className="section-title">
-          <Timer size={15} color="var(--accent-primary)" />
-          <span>周重置（7d）随机错峰自动激活</span>
-          <span className="section-subtitle">
-            仅针对 7 天额度 100% 未计时的账号，随机错峰发 1 条极轻 Flash 请求点亮周倒计时（不碰 5h，单号 12h 强冷却）
-          </span>
-        </div>
-
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: 12,
-            padding: '10px 12px',
-            borderRadius: 10,
-            background: 'var(--bg-surface-muted)',
-            border: '1px solid var(--border-subtle)',
-          }}
-        >
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-            <span style={{ fontWeight: 600, fontSize: 13 }}>开启周重置随机错峰自动激活</span>
-            <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-              每次仅串行处理 1 个随机账号，绝不并发齐发；多设备同步时建议仅在 1 台主力机开启
-            </span>
-          </div>
-          <button
-            type="button"
-            className={`toggle-switch ${weeklyWarmup.enabled ? 'on' : ''}`}
-            aria-label="开启周重置随机错峰自动激活"
-            onClick={() => updateWeeklyWarmup({ enabled: !weeklyWarmup.enabled })}
-          />
-        </div>
-
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
-            gap: 10,
-          }}
-        >
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              padding: '9px 12px',
-              borderRadius: 10,
-              background: 'var(--bg-surface-muted)',
-              border: '1px solid var(--border-subtle)',
-            }}
-          >
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-              <span style={{ fontSize: 12.5, fontWeight: 600 }}>仅激活 Pro / Ultra 付费账号</span>
-              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>跳过 Free 基础账号</span>
-            </div>
-            <button
-              type="button"
-              className={`toggle-switch ${weeklyWarmup.paid_only ? 'on' : ''}`}
-              aria-label="仅激活付费账号"
-              onClick={() => updateWeeklyWarmup({ paid_only: !weeklyWarmup.paid_only })}
-            />
-          </div>
-
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 8,
-              padding: '9px 12px',
-              borderRadius: 10,
-              background: 'var(--bg-surface-muted)',
-              border: '1px solid var(--border-subtle)',
-            }}
-          >
-            <span style={{ fontSize: 12.5, fontWeight: 600, whiteSpace: 'nowrap' }}>随机间隔（分钟）</span>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <input
-                className="input"
-                type="number"
-                min={2}
-                max={180}
-                style={{ width: 64, textAlign: 'center' }}
-                value={weeklyWarmup.min_interval_mins}
-                onChange={(e) => {
-                  const v = Math.max(2, Math.min(180, Number(e.target.value) || 8));
-                  updateWeeklyWarmup({
-                    min_interval_mins: v,
-                    max_interval_mins: Math.max(v, weeklyWarmup.max_interval_mins),
-                  });
-                }}
-              />
-              <span style={{ color: 'var(--text-muted)', fontSize: 12 }}>~</span>
-              <input
-                className="input"
-                type="number"
-                min={2}
-                max={360}
-                style={{ width: 64, textAlign: 'center' }}
-                value={weeklyWarmup.max_interval_mins}
-                onChange={(e) => {
-                  const v = Math.max(weeklyWarmup.min_interval_mins, Math.min(360, Number(e.target.value) || 25));
-                  updateWeeklyWarmup({ max_interval_mins: v });
-                }}
-              />
-            </div>
-          </div>
-        </div>
-
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: 10,
-            padding: '9px 12px',
-            borderRadius: 10,
-            background: 'var(--bg-surface-muted)',
-            border: '1px solid var(--border-subtle)',
-            fontSize: 12,
-          }}
-        >
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0, flex: 1 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <span style={{ fontWeight: 600, color: 'var(--accent-primary)' }}>
-                待激活周满额号：{warmupRuntime?.pending_count ?? 0} 个
-              </span>
-              <span style={{ color: 'var(--text-secondary)' }}>{nextWarmupLabel}</span>
-            </div>
-            {snapshot.settings.weekly_warmup?.last_summary && (
-              <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                最近记录：{snapshot.settings.weekly_warmup.last_summary}
-              </span>
-            )}
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <button
-              type="button"
-              className="btn"
-              disabled={busyAction !== null}
-              onClick={onTriggerWeeklyWarmup}
-              title="立刻对 1 个周满额账号做一次单号轻量预热测试"
-            >
-              {busyAction === 'weekly-warmup' ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
-              <span>{busyAction === 'weekly-warmup' ? '激活中...' : '立即激活 1 个号'}</span>
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={busyAction !== null}
-              onClick={() => onUpdateSettings(draft)}
-            >
-              <Save size={13} />
-              <span>保存设置</span>
-            </button>
-          </div>
         </div>
       </section>
 

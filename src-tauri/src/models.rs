@@ -393,13 +393,13 @@ pub struct FailoverSettings {
 impl Default for FailoverSettings {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             threshold_pct: 8.0,
             ultra_threshold_pct: default_ultra_threshold_pct(),
             allow_primary_auto_failover: false,
             confirm_consecutive_hits: default_confirm_consecutive_hits(),
-            auto_retry_on_exhausted: true,
-            realtime_session_sync: true,
+            auto_retry_on_exhausted: false,
+            realtime_session_sync: false,
             cooldown_secs: 300,
             max_retries_per_5m: 2,
             sync_interval_secs: 10,
@@ -1094,7 +1094,9 @@ mod tests {
         }
         let settings: AppSettings = serde_json::from_value(val)
             .expect("legacy AppSettings with unknown gateway field should deserialize");
-        assert!(settings.failover.enabled);
+        assert!(!settings.failover.enabled);
+        assert!(!settings.failover.auto_retry_on_exhausted);
+        assert!(!settings.failover.realtime_session_sync);
         assert_eq!(settings.failover.threshold_pct, 8.0);
     }
 

@@ -127,13 +127,13 @@ pub struct FamilyLockStateFile {
 
 type BucketWatermark = (u64, u64, u64, u64, i64);
 
-const MANUAL_SYNC_COOLDOWN_SECS: i64 = 30;
-const ACTIVE_SYNC_INTERVAL_SECS: i64 = 1200; // 20m active sync floor
-const IDLE_HEARTBEAT_INTERVAL_SECS: i64 = 3600; // 60m idle heartbeat floor
+const MANUAL_SYNC_COOLDOWN_SECS: i64 = 60;
+const ACTIVE_SYNC_INTERVAL_SECS: i64 = 1800; // 30m active sync floor
+const IDLE_HEARTBEAT_INTERVAL_SECS: i64 = 7200; // 2h idle heartbeat floor
 const LIMIT_BACKOFF_SECS: i64 = 1800;
 const BUDGET_MAX_PER_1H: usize = 2;
-const BUDGET_MAX_PER_12H: usize = 12;
-const BUDGET_MAX_PER_24H: usize = 24;
+const BUDGET_MAX_PER_12H: usize = 8;
+const BUDGET_MAX_PER_24H: usize = 16;
 
 #[derive(Debug, Clone, Default)]
 struct GroupSyncGuard {
@@ -1290,16 +1290,26 @@ async fn sync_group_internal(
     let now_pre = Utc::now().timestamp();
 
     if manual {
-        let in_manual_cooldown = GROUP_SYNC_GUARDS
+        let guard_opt = GROUP_SYNC_GUARDS
             .read()
             .ok()
-            .and_then(|m| m.get(&cache_key).cloned())
-            .map(|g| g.last_manual_sync_at > 0 && now_pre - g.last_manual_sync_at < MANUAL_SYNC_COOLDOWN_SECS)
-            .unwrap_or(false);
-        if in_manual_cooldown {
-            if let Some(cached) = get_cached_board_for_profile(&profile.group_id, Some(&profile.member_id)) {
-                return Ok(cached);
+            .and_then(|m| m.get(&cache_key).cloned());
+        if let Some(ref g) = guard_opt {
+            if now_pre < g.backoff_until {
+                if let Some(cached) = get_cached_board_for_profile(&profile.group_id, Some(&profile.member_id)) {
+                    return Ok(cached);
+                }
+                let remain = g.backoff_until.saturating_sub(now_pre);
+                return Err(format!("家庭组处于限流退避窗口（剩余约 {remain} 秒），请稍后再试"));
             }
+            if g.last_manual_sync_at > 0 && now_pre - g.last_manual_sync_at < MANUAL_SYNC_COOLDOWN_SECS {
+                let remain = MANUAL_SYNC_COOLDOWN_SECS - (now_pre - g.last_manual_sync_at);
+                return Err(format!("手动同步冷却中（请 {remain} 秒后再试，避免高频消耗配额）"));
+            }
+        }
+        // Stamp cooldown BEFORE the network call so both failures and empty-cache clicks are hard-throttled.
+        if let Ok(mut gm) = GROUP_SYNC_GUARDS.write() {
+            gm.entry(cache_key.clone()).or_default().last_manual_sync_at = now_pre;
         }
     }
 
@@ -2357,11 +2367,11 @@ mod tests {
 
     #[test]
     fn test_family_sync_hard_budget_limits_and_disk_roundtrip() {
-        assert_eq!(ACTIVE_SYNC_INTERVAL_SECS, 1200);
-        assert_eq!(IDLE_HEARTBEAT_INTERVAL_SECS, 3600);
+        assert_eq!(ACTIVE_SYNC_INTERVAL_SECS, 1800);
+        assert_eq!(IDLE_HEARTBEAT_INTERVAL_SECS, 7200);
         assert_eq!(BUDGET_MAX_PER_1H, 2);
-        assert_eq!(BUDGET_MAX_PER_12H, 12);
-        assert_eq!(BUDGET_MAX_PER_24H, 24);
+        assert_eq!(BUDGET_MAX_PER_12H, 8);
+        assert_eq!(BUDGET_MAX_PER_24H, 16);
 
         let now = 200_000i64;
         let mut hist = vec![now - 100, now - 500];
@@ -2427,7 +2437,7 @@ mod tests {
 
     #[test]
     fn test_disk_board_cache_roundtrip_and_manual_cooldown_constant() {
-        assert_eq!(MANUAL_SYNC_COOLDOWN_SECS, 30);
+        assert_eq!(MANUAL_SYNC_COOLDOWN_SECS, 60);
         let dir = std::env::temp_dir().join(format!("ghub_board_cache_test_{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("family_board_cache.json");

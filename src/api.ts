@@ -127,13 +127,13 @@ async function gatewayHttpRequest<T>(
 // Fallback preview data only used when opening `vite dev` directly in a browser without Tauri runtime
 const PREVIEW_SETTINGS: AppSettings = {
   failover: {
-    enabled: true,
+    enabled: false,
     threshold_pct: 8,
     ultra_threshold_pct: 2,
     allow_primary_auto_failover: false,
     confirm_consecutive_hits: 2,
-    auto_retry_on_exhausted: true,
-    realtime_session_sync: true,
+    auto_retry_on_exhausted: false,
+    realtime_session_sync: false,
     cooldown_secs: 300,
     max_retries_per_5m: 2,
     sync_interval_secs: 10,
@@ -441,7 +441,7 @@ function buildPreviewSnapshot(): DashboardSnapshot {
     settings: previewSettingsState,
     antigravity_detected: 'Antigravity.exe (已就绪)',
     bridge_url: 'http://127.0.0.1:3428',
-    last_sync_event: '00:52:10 已跨窗实时同步 2 条新会话',
+    last_sync_event: '12:00:00 已启用账号物理隔离与低频保护',
     model_name_map: {
       MODEL_PLACEHOLDER_M318: 'Gemini 4 Argon',
       MODEL_PLACEHOLDER_M312: 'Claude Opus 5.5',
@@ -452,7 +452,7 @@ function buildPreviewSnapshot(): DashboardSnapshot {
       next_trigger_at: now + 780,
       next_target_email: 'sam.wu@example.dev',
     },
-    app_version: '0.3.9',
+    app_version: '0.4.0',
     update_status: buildPreviewUpdateStatus(),
     agy_cli: {
       installed: true,
@@ -515,7 +515,7 @@ function buildPreviewUpdateStatus(): UpdateStatus {
   const now = Math.floor(Date.now() / 1000);
   if (mode === 'available') {
     return {
-      current_version: '0.3.9',
+      current_version: '0.4.0',
       platform_key: 'windows-x86_64',
       state: 'available',
       has_update: true,
@@ -540,13 +540,13 @@ function buildPreviewUpdateStatus(): UpdateStatus {
     };
   }
   return {
-    current_version: '0.3.9',
+    current_version: '0.4.0',
     platform_key: 'windows-x86_64',
     state: 'up_to_date',
     has_update: false,
-    latest_version: '0.3.9',
+    latest_version: '0.4.0',
     published_at: '2026-12-19',
-    release_title: 'GravityHub v0.3.9',
+    release_title: 'GravityHub v0.4.0',
     release_notes: PREVIEW_CHANGELOG[0].notes,
     current_notes: PREVIEW_CHANGELOG,
     download_url: null,
@@ -556,7 +556,7 @@ function buildPreviewUpdateStatus(): UpdateStatus {
     total_bytes: 0,
     progress_pct: 0,
     last_checked_at: now - 60,
-    message: '当前已是最新版本 v0.3.9',
+    message: '当前已是最新版本 v0.4.0',
     error: null,
   };
 }
@@ -1415,8 +1415,12 @@ export const api = {
     return invoke<string>('set_agy_shared_server_env', { enabled });
   },
   async launchSlot(email: string): Promise<string> {
-    if (!isTauriRuntime()) return `预览模式：已启动新副窗 (${email})`;
+    if (!isTauriRuntime()) return `预览模式：已启动专属隔离副窗 (${email})`;
     return invoke<string>('launch_slot_window', { email });
+  },
+  async openSameAccountWindow(slotId: string): Promise<string> {
+    if (!isTauriRuntime()) return `预览模式：已为 ${slotId} 新开同号窗口`;
+    return invoke<string>('open_same_account_window', { slotId });
   },
   async focusInstance(pid: number): Promise<void> {
     if (!isTauriRuntime()) return;

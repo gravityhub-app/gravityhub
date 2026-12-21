@@ -2208,6 +2208,26 @@ fn ensure_embedded_enabled(is_loopback_route: bool) -> Result<PathBuf, (StatusCo
     Ok(crate::paths::family_server_db_file())
 }
 
+fn check_embedded_write_rate_limit(route: &str, max_per_min: usize) -> Result<(), (StatusCode, Json<Value>)> {
+    use once_cell::sync::Lazy;
+    use std::sync::Mutex;
+    static HITS: Lazy<Mutex<HashMap<String, Vec<i64>>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+    let now = Utc::now().timestamp();
+    let mut map = HITS
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": "rate limiter lock failed" }))))?;
+    let list = map.entry(route.to_string()).or_default();
+    list.retain(|&ts| now.saturating_sub(ts) < 60);
+    if list.len() >= max_per_min {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "ok": false, "error": "请求过于频繁，请 1 分钟后再试" })),
+        ));
+    }
+    list.push(now);
+    Ok(())
+}
+
 fn map_err((code, msg): (u16, String)) -> (StatusCode, Json<Value>) {
     (
         StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
@@ -2221,6 +2241,9 @@ pub fn build_embedded_family_router(is_loopback: bool) -> Router {
             "/v1/family/groups",
             post(move |Json(body): Json<Value>| async move {
                 let db = ensure_embedded_enabled(is_loopback)?;
+                if !is_loopback {
+                    check_embedded_write_rate_limit("groups", 5)?;
+                }
                 let res = tokio::task::spawn_blocking(move || create_group_in_db(&db, &body))
                     .await
                     .map_err(|e| map_err((500, format!("{e}"))))?
@@ -2232,6 +2255,9 @@ pub fn build_embedded_family_router(is_loopback: bool) -> Router {
             "/v1/family/join",
             post(move |Json(body): Json<Value>| async move {
                 let db = ensure_embedded_enabled(is_loopback)?;
+                if !is_loopback {
+                    check_embedded_write_rate_limit("join", 5)?;
+                }
                 let res = tokio::task::spawn_blocking(move || join_group_in_db(&db, &body))
                     .await
                     .map_err(|e| map_err((500, format!("{e}"))))?

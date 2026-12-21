@@ -359,7 +359,7 @@ fn lookup_legacy_listening_ports_windows(pids: &[u32]) -> HashMap<u32, u16> {
 #[cfg(target_os = "windows")]
 pub fn discover_windows_and_language_servers() -> (HashMap<String, (u32, Option<u16>)>, Vec<LanguageServerProc>) {
     let entries = win_proc::enumerate_matching_processes();
-    let re_slot = regex::Regex::new(r"(?i)\.antigravity_instances[\\/](slot-\d+)").unwrap();
+    let re_slot = regex::Regex::new(r"(?i)\.antigravity_instances[\\/](slot-\d+|acc-[a-z0-9-]+)").unwrap();
     let re_cdp = regex::Regex::new(r"--remote-debugging-port=(\d+)").unwrap();
     let re_csrf = regex::Regex::new(r"--csrf_token[=\s]+([^\s]+)").unwrap();
 
@@ -484,7 +484,7 @@ pub fn discover_windows_and_language_servers() -> (HashMap<String, (u32, Option<
     };
     let text = String::from_utf8_lossy(&out.stdout);
     let re_csrf = regex::Regex::new(r"--csrf_token[=\s]+([^\s]+)").unwrap();
-    let re_slot = regex::Regex::new(r"(?i)\.antigravity_instances/(slot-\d+)").unwrap();
+    let re_slot = regex::Regex::new(r"(?i)\.antigravity_instances/(slot-\d+|acc-[a-z0-9-]+)").unwrap();
     let re_cdp = regex::Regex::new(r"--remote-debugging-port=(\d+)").unwrap();
     let mut live_pids: HashSet<u32> = HashSet::new();
 
@@ -564,7 +564,7 @@ pub fn discover_antigravity_windows() -> HashMap<String, (u32, Option<u16>)> {
         return map;
     };
     let text = String::from_utf8_lossy(&out.stdout);
-    let re_slot = regex::Regex::new(r"(?i)\.antigravity_instances/(slot-\d+)").unwrap();
+    let re_slot = regex::Regex::new(r"(?i)\.antigravity_instances/(slot-\d+|acc-[a-z0-9-]+)").unwrap();
     let re_cdp = regex::Regex::new(r"--remote-debugging-port=(\d+)").unwrap();
     for line in text.lines() {
         if !line.contains("Antigravity.app/Contents/MacOS") || line.contains("--type=") {
@@ -1297,53 +1297,11 @@ pub async fn switch_agy_cli_account(
     .await;
 
     let outcome = sync_agy_cli_on_primary_switch();
-    if let Some(cid) = restart_conversation_id.map(str::trim).filter(|s| !s.is_empty()) {
-        // 仅重连指定 conversation_id 的独立 agy 终端（绝不误杀其他终端或桌面窗口）
-        let matching_pids: Vec<u32> = discover_agy_cli_processes()
-            .into_iter()
-            .filter(|p| p.conversation_id.as_deref() == Some(cid))
-            .map(|p| p.pid)
-            .collect();
-        for pid in matching_pids {
-            #[cfg(target_os = "windows")]
-            {
-                let _ = Command::new("taskkill")
-                    .args(["/PID", &pid.to_string(), "/T"])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .status();
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let _ = Command::new("kill")
-                    .args(["-TERM", &pid.to_string()])
-                    .status();
-            }
-        }
-        if let Some(agy_exe) = detect_agy_cli_exe() {
-            #[cfg(target_os = "windows")]
-            {
-                let agy_str = agy_exe.to_string_lossy().to_string();
-                let _ = Command::new("cmd")
-                    .args(["/C", "start", "", &agy_str, &format!("--conversation={cid}")])
-                    .spawn();
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let script = format!(
-                    "tell application \"Terminal\" to do script \"{} --conversation={}\"",
-                    agy_exe.to_string_lossy(),
-                    cid
-                );
-                let _ = Command::new("osascript").args(["-e", &script]).spawn();
-            }
-        }
-        return Ok(format!(
-            "CLI 凭据已切换至 {}，并已重连会话 {cid}（请在新终端继续交互）{primary_diff_note}",
-            acc.email
-        ));
-    }
-
-    let base_msg = format!("CLI 凭据已切换至 {}{primary_diff_note}", acc.email);
+    let _ = restart_conversation_id; // Never auto-resume a prior account's conversation ID across accounts
+    let base_msg = format!(
+        "CLI 凭据已切换至 {}。为避免跨号复用轨迹触发风控，请新开 agy 会话，切勿使用 --conversation 续聊上一账号历史对话{primary_diff_note}",
+        acc.email
+    );
     Ok(append_agy_cli_sync_hint(base_msg, &outcome))
 }
 
@@ -1734,6 +1692,7 @@ fn restart_slot_antigravity_app(
 
     let mut cmd = Command::new(&exe);
     cmd.arg(format!("--user-data-dir={}", slot_user_data.to_string_lossy()))
+        .arg("--remote-debugging-address=127.0.0.1")
         .arg(format!("--remote-debugging-port={cdp_port}"))
         .env("SSH_CONNECTION", "127.0.0.1 1 127.0.0.1 22")
         .env("USERPROFILE", &slot_home)
@@ -1807,6 +1766,7 @@ fn restart_slot_antigravity_app(
     }
     let mut cmd = Command::new(&exe);
     cmd.arg(format!("--user-data-dir={}", slot_user_data.to_string_lossy()))
+        .arg("--remote-debugging-address=127.0.0.1")
         .arg(format!("--remote-debugging-port={cdp_port}"))
         .env("SSH_CONNECTION", "127.0.0.1 1 127.0.0.1 22")
         .env("HOME", &slot_home);
@@ -2096,19 +2056,26 @@ pub async fn switch_slot_account_verified(
     }
 }
 
-/// Shared subdirectories under `~/.gemini/antigravity` linked into every slot.
-/// NEVER add `daemon`, `presence`, `crashes`, or `cache` here — those hold per-instance locks/runtime state.
+/// Pure, identity-free shared subdirectories under `~/.gemini/antigravity` linked into every slot.
+/// Conversation/trajectory/context directories are STRICTLY isolated per account slot to prevent cross-account linkage.
+/// NEVER add `daemon`, `presence`, `crashes`, `cache`, or any item from `AGY_ISOLATED_DIRS` here.
 const AGY_SHARED_DIRS: &[&str] = &[
-    "conversations",
-    "brain",
-    "chapter_titles",
-    "annotations",
     "builtin",
     "lib",
     "global_workflows",
     "plugin_data",
     "sidecar_data",
     "mcp",
+    "bin",
+];
+
+/// Conversation, trajectory, memory, and scratch directories that MUST be physically isolated per slot.
+/// Existing Junctions/symlinks at these paths are detached safely (link only, target data untouched).
+const AGY_ISOLATED_DIRS: &[&str] = &[
+    "conversations",
+    "brain",
+    "chapter_titles",
+    "annotations",
     "context_state",
     "worktrees",
     "browser_recordings",
@@ -2116,7 +2083,6 @@ const AGY_SHARED_DIRS: &[&str] = &[
     "knowledge",
     "implicit",
     "code_tracker",
-    "bin",
     "scratch",
 ];
 
@@ -2251,12 +2217,106 @@ fn link_shared_file(src: &Path, dst: &Path) {
     }
 }
 
-/// Prepare a slot directory with Junctions/Symlinks sharing conversations/brain/config, OS user folders,
-/// and common developer config files, while copying `antigravity_state.pbtxt` to prevent ghost project migration.
+/// Safely detach a directory Junction or symlink WITHOUT deleting anything inside its target.
+/// Returns `Ok(true)` if a reparse point / symlink was removed, `Ok(false)` if path didn't exist or is a regular dir/file.
+pub(crate) fn detach_reparse_point_if_link(dst: &Path) -> Result<bool, String> {
+    let Ok(meta) = std::fs::symlink_metadata(dst) else {
+        return Ok(false);
+    };
+    let ft = meta.file_type();
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let is_reparse = ft.is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0);
+        if !is_reparse {
+            return Ok(false);
+        }
+        // RemoveDirectoryW removes ONLY the directory junction/symlink itself, never target contents.
+        if std::fs::remove_dir(dst).is_ok() {
+            return Ok(true);
+        }
+        std::fs::remove_file(dst)
+            .map(|_| true)
+            .map_err(|e| format!("摘除旧链接 {} 失败: {e}", dst.display()))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if !ft.is_symlink() {
+            return Ok(false);
+        }
+        std::fs::remove_file(dst)
+            .map(|_| true)
+            .map_err(|e| format!("摘除旧符号链接 {} 失败: {e}", dst.display()))
+    }
+}
+
+/// Sanitize an account email into a dedicated, path-safe isolated desktop slot id (`acc-<email>`).
+pub fn sanitize_account_slot_id(email: &str) -> String {
+    let raw = email
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>();
+    let mut collapsed = String::with_capacity(raw.len());
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch == '-' {
+            if !prev_dash && !collapsed.is_empty() {
+                collapsed.push('-');
+                prev_dash = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_dash = false;
+        }
+    }
+    let trimmed = collapsed.trim_matches('-');
+    if trimmed.is_empty() {
+        return "acc-default".to_string();
+    }
+    format!("acc-{trimmed}").chars().take(64).collect()
+}
+
+pub(crate) fn write_slot_account_marker(slot_root: &Path, email: &str) {
+    let norm = email.trim().to_lowercase();
+    if !norm.is_empty() && norm.contains('@') {
+        let _ = std::fs::create_dir_all(slot_root);
+        let _ = std::fs::write(slot_root.join(".slot_account"), format!("{norm}\n"));
+    }
+}
+
+/// Read the account email bound to an isolated desktop/CLI slot if previously stamped.
+pub(crate) fn read_slot_account_marker(slot_root: &Path) -> Option<String> {
+    std::fs::read_to_string(slot_root.join(".slot_account"))
+        .ok()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| s.contains('@'))
+}
+
+fn allocate_cdp_port_for_slot(slot_id: &str, running: &HashMap<String, (u32, Option<u16>)>) -> u16 {
+    if let Some(&(_, Some(p))) = running.get(slot_id) {
+        return p;
+    }
+    let used: HashSet<u16> = running.values().filter_map(|(_, p)| *p).collect();
+    let hash = slot_id
+        .bytes()
+        .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
+    let start = 9230u16 + (hash % 70) as u16;
+    for offset in 0..70u16 {
+        let cand = 9230u16 + ((start - 9230 + offset) % 70);
+        if !used.contains(&cand) {
+            return cand;
+        }
+    }
+    9299
+}
+
+/// Prepare a slot directory with identity-free tool/plugin links and physically isolated conversation dirs.
 ///
 /// SAFETY WARNING: Because `slot_home` contains directory Junctions/Symlinks pointing at the user's real
-/// Desktop/Documents/Downloads/etc., NEVER invoke blind recursive deletion tools (like legacy PowerShell
-/// `Remove-Item -Recurse` that follow reparse points) on `slot_home`; unlink reparse points first.
+/// Desktop/Documents/Downloads/etc., NEVER invoke blind recursive deletion tools on `slot_home`; unlink first.
 pub(crate) fn prepare_slot_home_in(
     real_home: &Path,
     slot_root: &Path,
@@ -2279,8 +2339,15 @@ pub(crate) fn prepare_slot_home_in(
         let _ = std::fs::copy(&src_state, &dst_state);
     }
 
-    // Create Junctions (Windows) / Symlinks (macOS/Unix) for shared Antigravity subdirectories
-    // (never hardlink SQLite WAL files or share daemon/presence/crashes/cache)
+    // Safely detach any legacy cross-account Junctions/symlinks on isolated conversation/trajectory dirs,
+    // then materialize real per-slot directories so accounts never share trajectories.
+    for sub in AGY_ISOLATED_DIRS {
+        let dst = slot_agy.join(sub);
+        let _ = detach_reparse_point_if_link(&dst);
+        let _ = std::fs::create_dir_all(&dst);
+    }
+
+    // Create Junctions (Windows) / Symlinks (macOS/Unix) ONLY for identity-free shared tool/plugin dirs.
     for sub in AGY_SHARED_DIRS {
         let src = real_home.join(".gemini").join("antigravity").join(sub);
         let dst = slot_agy.join(sub);
@@ -2420,6 +2487,7 @@ pub(crate) fn prepare_cli_slot_in(
     }
 
     credential::write_home_tokens_in_place(&slot_home, oauth_payload)?;
+    write_slot_account_marker(&slot_root, email);
     let token_path = slot_cli_dir.join("antigravity-oauth-token");
     let slot_home_str = slot_home.to_string_lossy().to_string();
     let clean_proxy = proxy
@@ -2740,7 +2808,7 @@ pub fn sync_primary_layout_all() -> Result<String, String> {
                 continue;
             };
             let slot_id = name.to_lowercase();
-            if !slot_id.starts_with("slot-") {
+            if !slot_id.starts_with("slot-") && !slot_id.starts_with("acc-") {
                 continue;
             }
             if running.contains_key(&slot_id) {
@@ -2761,7 +2829,86 @@ pub fn sync_primary_layout_all() -> Result<String, String> {
     ))
 }
 
-/// Launch a new isolated Antigravity sub-window (slot-N) bound to a specific account.
+/// Open an additional native window (`--new-window`) sharing the EXACT same account, HOME,
+/// device identity, and conversation store (safe same-account multi-window for local + SSH remote work).
+pub fn open_same_account_window(
+    slot_id: &str,
+    exe_override: Option<&str>,
+    proxy_url: Option<&str>,
+) -> Result<String, String> {
+    let target_slot = slot_id.trim().to_lowercase();
+    let exe = exe_override
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(paths::detect_antigravity_exe)
+        .ok_or_else(|| "未检测到 Antigravity 客户端，请在设置中指定可执行文件路径".to_string())?;
+
+    if target_slot.is_empty() || target_slot == "primary" {
+        #[cfg(target_os = "windows")]
+        {
+            const DETACHED_PROCESS: u32 = 0x00000008;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+            let mut cmd = Command::new(&exe);
+            cmd.arg("--new-window")
+                .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+            cmd.spawn()
+                .map_err(|e| format!("新开主账号窗口失败: {e}"))?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let res = Command::new("open")
+                .args(["-n", "-a", "Antigravity", "--args", "--new-window"])
+                .spawn();
+            if res.is_err() {
+                Command::new(&exe)
+                    .arg("--new-window")
+                    .spawn()
+                    .map_err(|e| format!("新开主账号窗口失败: {e}"))?;
+            }
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            Command::new(&exe)
+                .arg("--new-window")
+                .spawn()
+                .map_err(|e| format!("新开主账号窗口失败: {e}"))?;
+        }
+        return Ok("已新开主账号同号窗口（共用同一套身份与会话列表，安全适用于多项目/SSH远程）".to_string());
+    }
+
+    let (slot_home, slot_user_data) = prepare_slot_home(&target_slot)?;
+    let mut cmd = Command::new(&exe);
+    cmd.arg(format!("--user-data-dir={}", slot_user_data.to_string_lossy()))
+        .arg("--new-window")
+        .env("SSH_CONNECTION", "127.0.0.1 1 127.0.0.1 22");
+    #[cfg(target_os = "windows")]
+    {
+        const DETACHED_PROCESS: u32 = 0x00000008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+        let real_home = paths::real_home_dir();
+        let appdata = std::env::var("APPDATA")
+            .unwrap_or_else(|_| real_home.join("AppData").join("Roaming").to_string_lossy().to_string());
+        let localappdata = std::env::var("LOCALAPPDATA")
+            .unwrap_or_else(|_| real_home.join("AppData").join("Local").to_string_lossy().to_string());
+        cmd.env("USERPROFILE", &slot_home)
+            .env("HOME", &slot_home)
+            .env("APPDATA", appdata)
+            .env("LOCALAPPDATA", localappdata)
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        cmd.env("HOME", &slot_home);
+    }
+    apply_account_proxy_to_command(&mut cmd, proxy_url);
+    cmd.spawn()
+        .map_err(|e| format!("新开同号窗口 {target_slot} 失败: {e}"))?;
+    Ok(format!("已为槽位 {target_slot} 新开同号窗口（共用同一身份与会话列表）"))
+}
+
+/// Launch a dedicated physically-isolated Antigravity sub-window (`acc-<email>`) bound to a specific account.
+/// If the account is already active in a running window, safely opens a same-account `--new-window` instead
+/// of creating a second isolated HOME slot.
 pub async fn launch_new_slot(
     acc: &mut AccountRecord,
     exe_override: Option<&str>,
@@ -2772,19 +2919,48 @@ pub async fn launch_new_slot(
         .or_else(paths::detect_antigravity_exe)
         .ok_or_else(|| "未检测到 Antigravity 客户端，请在设置中指定可执行文件路径".to_string())?;
 
+    let target_email = acc.email.trim().to_lowercase();
+    let dedicated_slot_id = sanitize_account_slot_id(&target_email);
     let running = discover_antigravity_windows();
-    let mut slot_num: u16 = 1;
-    while running.contains_key(&format!("slot-{slot_num}")) {
-        slot_num += 1;
+
+    // If this exact account is already active in primary or its dedicated slot, open a same-account window.
+    if running.contains_key(&dedicated_slot_id) {
+        return open_same_account_window(&dedicated_slot_id, exe_override, acc.proxy_url.as_deref());
     }
-    let slot_id = format!("slot-{slot_num}");
-    let cdp_port: u16 = 9222 + slot_num;
+    let primary_live_email = if running.contains_key("primary") {
+        let (_, ls_procs) = tokio::task::spawn_blocking(discover_windows_and_language_servers)
+            .await
+            .unwrap_or_default();
+        if let Some(pls) = ls_procs.into_iter().find(|p| p.slot_id == "primary") {
+            if let Some(port) = pls.port {
+                query_ls_user_email(port, &pls.csrf_token).await
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if primary_live_email
+        .as_deref()
+        .map(|s| s.trim().eq_ignore_ascii_case(&target_email))
+        .unwrap_or(false)
+    {
+        return open_same_account_window("primary", exe_override, acc.proxy_url.as_deref());
+    }
+
+    let slot_id = dedicated_slot_id;
+    let cdp_port: u16 = allocate_cdp_port_for_slot(&slot_id, &running);
 
     let (slot_home, slot_user_data) = prepare_slot_home(&slot_id)?;
+    let slot_root = paths::instances_root_dir().join(&slot_id);
+    write_slot_account_marker(&slot_root, &target_email);
 
     // Silently inherit primary window Side-pane & UI layout before launching slot
     let _ = sync_layout_to_slot(&slot_id);
-    let _ = std::fs::remove_file(paths::instances_root_dir().join(&slot_id).join(".pending_layout_sync"));
+    let _ = std::fs::remove_file(slot_root.join(".pending_layout_sync"));
 
     // Write account OAuth token before launch (both Desktop App & agy CLI paths)
     let client = google_api::build_http_client_for_account(acc)?;
@@ -2795,6 +2971,7 @@ pub async fn launch_new_slot(
 
     let mut cmd = Command::new(&exe);
     cmd.arg(format!("--user-data-dir={}", slot_user_data.to_string_lossy()))
+        .arg("--remote-debugging-address=127.0.0.1")
         .arg(format!("--remote-debugging-port={cdp_port}"))
         .env("SSH_CONNECTION", "127.0.0.1 1 127.0.0.1 22");
 
@@ -3067,6 +3244,10 @@ pub async fn collect_instances(
 
         let display_name = if slot_id == "primary" {
             "主账号窗口".to_string()
+        } else if slot_id.starts_with("acc-") {
+            let label = read_slot_account_marker(&paths::instances_root_dir().join(&slot_id))
+                .unwrap_or_else(|| slot_id.trim_start_matches("acc-").to_string());
+            format!("专属副窗 {label}")
         } else {
             format!("多开窗口 {}", slot_id.trim_start_matches("slot-"))
         };
@@ -3130,18 +3311,36 @@ mod tests {
 
     #[test]
     fn test_slot_shared_lists_exclude_private_and_isolated_dirs() {
-        for forbidden in ["daemon", "presence", "crashes", "cache"] {
+        for forbidden in [
+            "daemon",
+            "presence",
+            "crashes",
+            "cache",
+            "conversations",
+            "brain",
+            "chapter_titles",
+            "annotations",
+            "context_state",
+            "worktrees",
+            "browser_recordings",
+            "playground",
+            "knowledge",
+            "implicit",
+            "code_tracker",
+            "scratch",
+        ] {
             assert!(
                 !AGY_SHARED_DIRS.contains(&forbidden),
                 "AGY_SHARED_DIRS must keep `{forbidden}` isolated per slot"
             );
         }
-        for required in ["knowledge", "implicit", "code_tracker", "bin", "scratch"] {
+        for required in ["builtin", "lib", "global_workflows", "plugin_data", "sidecar_data", "mcp", "bin"] {
             assert!(
                 AGY_SHARED_DIRS.contains(&required),
                 "AGY_SHARED_DIRS missing `{required}`"
             );
         }
+        assert_eq!(AGY_ISOLATED_DIRS.len(), 12);
         for forbidden_home in ["Library", ".golgi", ".antigravity_cockpit"] {
             assert!(
                 !HOME_SHARED_DIRS.contains(&forbidden_home),
@@ -3166,18 +3365,25 @@ mod tests {
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
         ));
         let real_home = tmp.join("real_home");
-        let slot_root = tmp.join("slot-99");
+        let slot_root = tmp.join("acc-test-example-com");
 
         // Populate subset of real home dirs/files (intentionally omit Music/Videos/etc.)
         std::fs::create_dir_all(real_home.join("Desktop")).unwrap();
         std::fs::write(real_home.join("Desktop").join("note.txt"), "hello desktop").unwrap();
         std::fs::create_dir_all(real_home.join(".config")).unwrap();
-        std::fs::create_dir_all(real_home.join(".gemini").join("antigravity").join("knowledge")).unwrap();
+        std::fs::create_dir_all(real_home.join(".gemini").join("antigravity").join("mcp")).unwrap();
         std::fs::write(
-            real_home.join(".gemini").join("antigravity").join("knowledge").join("k.md"),
-            "kb",
+            real_home.join(".gemini").join("antigravity").join("mcp").join("tool.json"),
+            "{}",
         )
         .unwrap();
+        // Isolated conversation dir with a real file AND a legacy pre-existing link in the slot
+        let real_convs = real_home.join(".gemini").join("antigravity").join("conversations");
+        std::fs::create_dir_all(&real_convs).unwrap();
+        std::fs::write(real_convs.join("history.db"), "keep-me").unwrap();
+        let legacy_slot_convs = slot_root.join("home").join(".gemini").join("antigravity").join("conversations");
+        link_shared_dir(&real_convs, &legacy_slot_convs);
+
         // Isolated dir that must NOT be linked
         std::fs::create_dir_all(real_home.join(".gemini").join("antigravity").join("daemon")).unwrap();
         std::fs::write(real_home.join(".gemini").join("GEMINI.md"), "# global rules").unwrap();
@@ -3192,7 +3398,7 @@ mod tests {
         let (slot_home, slot_user_data) = prepare_slot_home_in(&real_home, &slot_root).unwrap();
         assert!(slot_user_data.is_dir());
 
-        // Shared dirs & files work and reflect real_home content
+        // Shared identity-free dirs & files work and reflect real_home content
         assert_eq!(
             std::fs::read_to_string(slot_home.join("Desktop").join("note.txt")).unwrap(),
             "hello desktop"
@@ -3203,12 +3409,18 @@ mod tests {
                 slot_home
                     .join(".gemini")
                     .join("antigravity")
-                    .join("knowledge")
-                    .join("k.md")
+                    .join("mcp")
+                    .join("tool.json")
             )
             .unwrap(),
-            "kb"
+            "{}"
         );
+        // Legacy conversations junction was safely detached into an empty real directory,
+        // and real_home/conversations/history.db MUST remain 100% intact!
+        let slot_convs = slot_home.join(".gemini").join("antigravity").join("conversations");
+        assert!(slot_convs.is_dir());
+        assert!(!slot_convs.join("history.db").exists(), "slot must not share primary conversations");
+        assert_eq!(std::fs::read_to_string(real_convs.join("history.db")).unwrap(), "keep-me");
         assert_eq!(
             std::fs::read_to_string(slot_home.join(".gemini").join("GEMINI.md")).unwrap(),
             "# global rules"
@@ -3244,9 +3456,16 @@ mod tests {
             let p = slot_home.join(rel);
             let _ = std::fs::remove_dir(&p).or_else(|_| std::fs::remove_file(&p));
         }
-        let kb_p = slot_home.join(".gemini").join("antigravity").join("knowledge");
-        let _ = std::fs::remove_dir(&kb_p).or_else(|_| std::fs::remove_file(&kb_p));
+        let mcp_p = slot_home.join(".gemini").join("antigravity").join("mcp");
+        let _ = std::fs::remove_dir(&mcp_p).or_else(|_| std::fs::remove_file(&mcp_p));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_sanitize_account_slot_id_is_dedicated_and_safe() {
+        assert_eq!(sanitize_account_slot_id("Alice@Example.com"), "acc-alice-example-com");
+        assert_eq!(sanitize_account_slot_id("..\\..\\evil/user@x.io"), "acc-evil-user-x-io");
+        assert_eq!(sanitize_account_slot_id("   "), "acc-default");
     }
 
     #[test]

@@ -1426,6 +1426,19 @@ pub fn discover_all_antigravity_conversation_dbs() -> Vec<std::path::PathBuf> {
     collect_dbs_from_candidate_dirs(&candidate_dirs)
 }
 
+pub(crate) fn resolve_slot_account_fallback(db_path: &std::path::Path) -> Option<String> {
+    let mut cur = db_path.parent();
+    while let Some(dir) = cur {
+        if let Some(parent) = dir.parent() {
+            if parent.file_name().and_then(|s| s.to_str()) == Some(".antigravity_instances") {
+                return crate::instances::read_slot_account_marker(dir);
+            }
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
 pub(crate) fn collect_official_usage_from_dbs_in_conn(
     dst: &mut Connection,
     db_paths: &[std::path::PathBuf],
@@ -1507,6 +1520,9 @@ pub(crate) fn collect_official_usage_from_dbs_in_conn(
                 continue;
             }
         }
+
+        let slot_fallback_acc = resolve_slot_account_fallback(&clean_path);
+        let db_fallback_acc = slot_fallback_acc.as_deref().unwrap_or(fallback_acc);
 
         // Use mode=ro WITHOUT immutable=1 so active SQLite `-wal` frames (latest live turns!) are read immediately.
         let uri = format!(
@@ -1652,7 +1668,7 @@ pub(crate) fn collect_official_usage_from_dbs_in_conn(
                         .find(|(seen_at, _)| *seen_at <= ts + 120)
                         .map(|(_, acc)| acc.as_str())
                 })
-                .unwrap_or(fallback_acc);
+                .unwrap_or(db_fallback_acc);
 
             if let Ok(n) = tx.execute(
                 "INSERT INTO usage_events
@@ -4849,5 +4865,30 @@ mod tests {
         assert_eq!(fetch("cli-1:2"), "cli@example.com");
         assert_eq!(fetch("cli-1:3"), "kept@example.com");
         assert_eq!(fetch("cli-1:0"), "未记录账号（历史会话）");
+    }
+
+    #[test]
+    fn test_resolve_slot_account_fallback_for_isolated_slots() {
+        let tmp = std::env::temp_dir().join(format!(
+            "gravityhub_slot_acc_fb_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let inst_root = tmp.join(".antigravity_instances");
+        let slot_a = inst_root.join("acc-alice-example-com");
+        let slot_b = inst_root.join("acc-bob-example-com");
+        let db_a = slot_a.join("home/.gemini/antigravity/conversations/conv-a.db");
+        let db_b = slot_b.join("home/.gemini/antigravity-cli/conversations/conv-b.db");
+        let db_primary = tmp.join(".gemini/antigravity/conversations/conv-p.db");
+        std::fs::create_dir_all(db_a.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(db_b.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(db_primary.parent().unwrap()).unwrap();
+        std::fs::write(slot_a.join(".slot_account"), "alice@example.com\n").unwrap();
+        std::fs::write(slot_b.join(".slot_account"), "bob@example.com\n").unwrap();
+
+        assert_eq!(resolve_slot_account_fallback(&db_a).as_deref(), Some("alice@example.com"));
+        assert_eq!(resolve_slot_account_fallback(&db_b).as_deref(), Some("bob@example.com"));
+        assert_eq!(resolve_slot_account_fallback(&db_primary), None);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

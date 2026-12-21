@@ -456,17 +456,30 @@ pub async fn sync_accounts_to_orca(
         });
     }
 
-    // 3. Snapshot original native `gemini:antigravity` + `gemini:antigravity-unified` credentials & CLI token file
+    // 3. Guard against corrupting a live desktop primary window via shared OS keyring.
+    if crate::instances::discover_antigravity_windows().contains_key("primary")
+    {
+        return Err("检测到 Antigravity 桌面主窗正在运行，为防止污染主窗账号与触发跨号风控，请先关闭主窗后再执行 Orca 凭据同步".to_string());
+    }
+
+    // 4. Snapshot original native `gemini:antigravity` + `gemini:antigravity-unified` credentials & CLI token file
     let orig_legacy_cred = credential::read_primary_legacy_credential().ok().flatten();
     let orig_unified_cred = credential::read_primary_unified_credential().ok().flatten();
     let orig_cli_file = credential::read_primary_cli_token_file();
 
-    let http_client = google_api::build_http_client();
     let mut refreshed_records: Vec<AccountRecord> = Vec::new();
     let mut wrote_any_credential = false;
 
     for mut acc in to_import {
         let email = acc.email.clone();
+        // Fail-Closed: always use per-account proxy client, never fall back to shared default IP.
+        let http_client = match google_api::build_http_client_for_account(&acc) {
+            Ok(c) => c,
+            Err(e) => {
+                failed.push(OrcaSyncItemFailure { email, error: e });
+                continue;
+            }
+        };
         let token_res = ensure_account_access_token(&http_client, &mut acc).await;
         let access_token = match token_res {
             Ok((at, changed)) => {

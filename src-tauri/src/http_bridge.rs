@@ -867,13 +867,46 @@ async fn api_prepare_cli_slot(
     }
 }
 
+async fn api_open_same_account_window(
+    State(state): State<Arc<SharedState>>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let slot_id = body
+        .get("slot_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("primary")
+        .trim()
+        .to_string();
+    let exe_override = state.settings.lock().await.antigravity_path_override.clone();
+    let proxy_url = {
+        let insts = state.cached_instances.lock().await;
+        let email = insts
+            .iter()
+            .find(|i| i.slot_id.eq_ignore_ascii_case(&slot_id))
+            .and_then(|i| i.email.clone());
+        drop(insts);
+        if let Some(em) = email {
+            let v = state.vault.lock().await;
+            v.accounts
+                .iter()
+                .find(|a| a.email.eq_ignore_ascii_case(&em))
+                .and_then(|a| a.proxy_url.clone())
+        } else {
+            None
+        }
+    };
+    match instances::open_same_account_window(&slot_id, exe_override.as_deref(), proxy_url.as_deref()) {
+        Ok(msg) => (StatusCode::OK, Json(json!({ "ok": true, "message": msg }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))),
+    }
+}
+
 async fn api_migrate(State(state): State<Arc<SharedState>>) -> Json<Value> {
     match vault::migrate_from_legacy_sources_with_revive(&state).await {
         Ok(res) => {
             if res.imported > 0 {
                 let st = state.clone();
                 crate::runtime::spawn(async move {
-                    crate::daemon::run_silent_tos_and_quota_check(st.clone()).await;
                     let _ = crate::daemon::refresh_instances_cache(&st).await;
                 });
             }
@@ -2101,6 +2134,7 @@ pub fn spawn_http_bridge(state: Arc<SharedState>, app_handle: crate::runtime::Ap
             .route("/api/agy/cli/shared-server", post(api_cli_shared_server))
             .route("/api/switch_events", get(api_switch_events))
             .route("/api/agy/launch", post(api_launch_slot))
+            .route("/api/slots/new-window", post(api_open_same_account_window))
             .route("/api/cli/slots", get(api_list_cli_slots))
             .route("/api/cli/slot", post(api_prepare_cli_slot))
             .route("/api/orca/accounts", get(api_orca_accounts))

@@ -137,6 +137,7 @@ pub(crate) async fn import_pasted_accounts_core(
     }
 
     if !to_save.is_empty() {
+        let new_emails: Vec<String> = to_save.iter().map(|r| r.email.clone()).collect();
         let mut guard = state.vault.lock().await;
         for rec in to_save {
             vault::clear_deleted_tombstone(&mut guard, &rec.email);
@@ -146,7 +147,7 @@ pub(crate) async fn import_pasted_accounts_core(
 
         let st = state.clone();
         crate::runtime::spawn(async move {
-            daemon::run_silent_tos_and_quota_check(st).await;
+            daemon::run_silent_tos_and_quota_check_for_emails(st, new_emails).await;
         });
     }
 

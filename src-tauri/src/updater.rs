@@ -31,6 +31,16 @@ pub fn current_platform_key() -> String {
 pub fn builtin_changelog() -> Vec<ReleaseChangelogEntry> {
     vec![
         ReleaseChangelogEntry {
+            version: "0.4.0".to_string(),
+            published_at: "2026-12-21".to_string(),
+            title: "Comprehensive Account Safety Hardening, Trajectory Isolation & Same-Account Multi-Window".to_string(),
+            notes: vec![
+                "Physically isolated all 12 conversation/trajectory/context directories (`conversations`, `brain`, `chapter_titles`, `annotations`, `context_state`, `worktrees`, `browser_recordings`, `playground`, `knowledge`, `implicit`, `code_tracker`, `scratch`) per slot and upgraded sub-windows from recycled `slot-N` to dedicated `acc-<email>` directories with `.slot_account` usage attribution fallback; legacy Junctions/symlinks are safely detached without touching primary history".to_string(),
+                "Hardened all Google outbound paths: aligned User-Agent to remove the third-party `/hub/` tag, permanently disabled `weekly_warmup` generative inference and `generateContent(\"ping\")` TOS probes (read-only checks only), serialized manual quota/action-link refreshes with jitter, restricted background polling strictly to active running windows (35-55m interval, 30m cache TTL, zero background calls for unopened standby/family accounts), eliminated 4s/8s live-recheck loops via 5m cooldown + backoff, and fixed `orca_sync` to respect per-account Fail-Closed proxies without corrupting live primary credentials".to_string(),
+                "Removed high-risk auto-failover/retry/cross-window trajectory sync bar from Workspace (defaults forced `false`), removed CLI `--conversation` cross-account resume, added explicit confirmation modals before switching Primary or global CLI credentials, added native `--new-window` same-account multi-window support, and tightened Family Group sync intervals (30m active / 2h idle / 60s hard manual cooldown)".to_string(),
+            ],
+        },
+        ReleaseChangelogEntry {
             version: "0.3.9".to_string(),
             published_at: "2026-12-21".to_string(),
             title: "Same-Group Multi-Identity Coexistence for Family Groups".to_string(),

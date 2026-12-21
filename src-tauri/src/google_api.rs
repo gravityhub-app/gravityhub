@@ -20,7 +20,7 @@ pub fn get_cloudcode_user_agent() -> &'static str {
         } else {
             ("linux", "amd64")
         };
-        format!("antigravity/hub/{ver} (aidev_client; os_type={os_type}; arch={arch})")
+        format!("antigravity/{ver} (aidev_client; os_type={os_type}; arch={arch})")
     })
 }
 
@@ -2061,7 +2061,7 @@ fn summarize_google_error_body(body: &str) -> String {
     }
 }
 
-/// Real TOS / Validation probe using official Antigravity UA and minimal 1-token request.
+/// Read-only TOS / Validation status check using official Antigravity UA (zero `generateContent("ping")` requests).
 pub async fn probe_account_tos(
     client: &Client,
     acc: &mut AccountRecord,
@@ -2084,79 +2084,81 @@ pub async fn probe_account_tos(
         }
     };
 
-    // Ensure cloudaicompanionProject is populated before probing
-    if acc.project_id.as_deref().unwrap_or("").trim().is_empty() {
-        if let Ok(resp) = client
-            .post(format!("{CLOUDCODE_BASE}/v1internal:loadCodeAssist"))
-            .bearer_auth(&token)
-            .header("User-Agent", get_cloudcode_user_agent())
-            .json(&json!({
-                "metadata": {
-                    "ideType": "ANTIGRAVITY"
-                }
-            }))
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                if let Ok(v) = resp.json::<Value>().await {
-                    if let Some(pid) = v.get("cloudaicompanionProject").and_then(|x| x.as_str()) {
-                        if !pid.trim().is_empty() {
-                            acc.project_id = Some(pid.to_string());
-                        }
+    let now = Utc::now().timestamp();
+    // Strictly read-only: query loadCodeAssist first (extracts project_id, tos/validation errors & links).
+    let lca_resp = client
+        .post(format!("{CLOUDCODE_BASE}/v1internal:loadCodeAssist"))
+        .bearer_auth(&token)
+        .header("User-Agent", get_cloudcode_user_agent())
+        .json(&json!({
+            "metadata": {
+                "ideType": "ANTIGRAVITY"
+            }
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("只读状态核验网络失败: {e}"))?;
+
+    let lca_status = lca_resp.status().as_u16();
+    let lca_text = lca_resp.text().await.unwrap_or_default();
+
+    match classify_tos_probe_response(lca_status, &lca_text) {
+        TosProbeOutcome::TosViolation { url } => {
+            acc.tos_checked_at = Some(now);
+            acc.tos_status = "tos_violation".to_string();
+            acc.tos_reason = Some("Google 服务条款违规封禁 (TOS_VIOLATION)".to_string());
+            if url.is_some() {
+                acc.appeal_url = url;
+            }
+            return Ok("tos_violation".to_string());
+        }
+        TosProbeOutcome::ValidationRequired { url } => {
+            acc.tos_checked_at = Some(now);
+            acc.tos_status = "validation_required".to_string();
+            acc.tos_reason = Some("需要完成 Google 账号身份验证".to_string());
+            if url.is_some() {
+                acc.appeal_url = url;
+            }
+            return Ok("validation_required".to_string());
+        }
+        TosProbeOutcome::Ok => {
+            if let Ok(v) = serde_json::from_str::<Value>(&lca_text) {
+                if let Some(pid) = v.get("cloudaicompanionProject").and_then(|x| x.as_str()) {
+                    if !pid.trim().is_empty() {
+                        acc.project_id = Some(pid.to_string());
                     }
                 }
             }
         }
-    }
-
-    let project = acc.project_id.clone().unwrap_or_default();
-    let mut probe_models = discover_lightweight_models(client, &token, &project).await;
-    for fallback in ["gemini-3-flash", "gemini-2.5-flash"] {
-        if !probe_models.iter().any(|m| m == fallback) {
-            probe_models.push(fallback.to_string());
+        _ => {
+            if lca_text.contains("VALIDATION_REQUIRED") {
+                acc.tos_checked_at = Some(now);
+                acc.tos_status = "validation_required".to_string();
+                acc.tos_reason = Some("需要完成 Google 账号身份验证".to_string());
+                if let Some(url) = crate::vault::extract_first_url(&lca_text, None) {
+                    acc.appeal_url = Some(url);
+                }
+                return Ok("validation_required".to_string());
+            }
+            let detail = summarize_google_error_body(&lca_text);
+            return Err(format!("只读状态核验返回异常 (HTTP {lca_status}): {detail}"));
         }
     }
 
-    let now = Utc::now().timestamp();
-    let mut last_status = 0u16;
-    for model in probe_models.iter().take(2) {
-        let payload = json!({
-            "project": project,
-            "model": model,
-            "request": {
-                "contents": [{ "role": "user", "parts": [{ "text": "ping" }] }],
-                "generationConfig": { "maxOutputTokens": 1 }
-            }
-        });
+    // Secondary read-only check via retrieveUserQuotaSummary (no generative inference).
+    let project = acc.project_id.clone().unwrap_or_default();
+    let q_resp = client
+        .post(format!("{CLOUDCODE_BASE}/v1internal:retrieveUserQuotaSummary"))
+        .bearer_auth(&token)
+        .header("User-Agent", get_cloudcode_user_agent())
+        .json(&json!({ "project": project }))
+        .send()
+        .await;
 
-        let resp = client
-            .post(format!("{CLOUDCODE_BASE}/v1internal:generateContent"))
-            .bearer_auth(&token)
-            .header("User-Agent", get_cloudcode_user_agent())
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| format!("TOS 探测网络失败: {e}"))?;
-
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        last_status = status.as_u16();
-
-        match classify_tos_probe_response(status.as_u16(), &text) {
-            TosProbeOutcome::Ok => {
-                acc.tos_checked_at = Some(now);
-                if acc.has_aicode_scope == Some(false) {
-                    acc.tos_status = "scope_outdated".to_string();
-                    acc.tos_reason = Some(SCOPE_OUTDATED_REASON.to_string());
-                    acc.appeal_url = None;
-                    return Ok("scope_outdated".to_string());
-                }
-                acc.tos_status = "ok".to_string();
-                acc.tos_reason = None;
-                acc.appeal_url = None;
-                return Ok("ok".to_string());
-            }
+    if let Ok(resp) = q_resp {
+        let q_status = resp.status().as_u16();
+        let q_text = resp.text().await.unwrap_or_default();
+        match classify_tos_probe_response(q_status, &q_text) {
             TosProbeOutcome::TosViolation { url } => {
                 acc.tos_checked_at = Some(now);
                 acc.tos_status = "tos_violation".to_string();
@@ -2175,120 +2177,29 @@ pub async fn probe_account_tos(
                 }
                 return Ok("validation_required".to_string());
             }
-            TosProbeOutcome::RetryNextModel => continue,
-            TosProbeOutcome::Unresolved(code) => {
-                let detail = summarize_google_error_body(&text);
-                return Err(format!("TOS 探测返回未识别状态 (HTTP {code}): {detail}"));
-            }
+            _ => {}
         }
     }
 
-    Err(format!("TOS 探测未获明确结论 (HTTP {last_status})"))
+    acc.tos_checked_at = Some(now);
+    if acc.has_aicode_scope == Some(false) {
+        acc.tos_status = "scope_outdated".to_string();
+        acc.tos_reason = Some(SCOPE_OUTDATED_REASON.to_string());
+        acc.appeal_url = None;
+        return Ok("scope_outdated".to_string());
+    }
+    acc.tos_status = "ok".to_string();
+    acc.tos_reason = None;
+    acc.appeal_url = None;
+    Ok("ok".to_string())
 }
 
-const WEEKLY_WARMUP_PROMPTS: &[&str] = &[
-    "Reply with the HTTP status code for Too Many Requests only.",
-    "Convert 2048 KB to MB. Number only.",
-    "What is the default HTTPS port? Number only.",
-    "Name the Rust macro used for formatted stdout printing. One word.",
-    "What does JSON stand for? Short answer.",
-    "Give the Unix command to print current working directory. One word.",
-    "What is 17 * 6? Number only.",
-    "Name the CSS property for rounded corners. One word.",
-    "Which HTTP method is idempotent for reading resources? One word.",
-    "What is the time complexity of binary search? Notation only.",
-    "How many bits are in an IPv4 address? Number only.",
-    "Name the SQL keyword used to remove duplicate rows. One word.",
-    "What is the default SSH port? Number only.",
-    "Give the Git subcommand to check working tree status. One word.",
-    "What is 2 to the power of 10? Number only.",
-    "Name the JSON value type for true or false. One word.",
-];
-
-/// Lightweight single-turn Flash request to kick off the 7-day weekly quota reset clock
-/// for an untouched 100%-full account, followed by an immediate quota refresh.
+/// Disabled for account safety: unofficial generative `generateContent` warmup requests are no longer sent.
 pub async fn warmup_account_weekly_window(
-    client: &Client,
-    acc: &mut AccountRecord,
+    _client: &Client,
+    _acc: &mut AccountRecord,
 ) -> Result<(String, QuotaSnapshot), String> {
-    if acc.project_id.as_deref().unwrap_or("").trim().is_empty() {
-        let _ = fetch_account_quota(client, acc).await;
-    }
-    let token = ensure_access_token(client, acc).await?;
-    let project = acc.project_id.clone().unwrap_or_default();
-
-    let (prompt, temp) = {
-        use rand::Rng;
-        let mut rng = rand::thread_rng();
-        let idx = rng.gen_range(0..WEEKLY_WARMUP_PROMPTS.len());
-        let t = (rng.gen_range(20..=70) as f64) / 100.0;
-        (WEEKLY_WARMUP_PROMPTS[idx], t)
-    };
-
-    let mut models = discover_lightweight_models(client, &token, &project).await;
-    for fallback in ["gemini-3.8-flash-tiered", "gemini-3-flash", "gemini-2.5-flash"] {
-        if !models.iter().any(|m| m == fallback) {
-            models.push(fallback.to_string());
-        }
-    }
-    let mut last_ok: Option<(String, QuotaSnapshot)> = None;
-    let mut last_err = String::new();
-
-    for model in &models {
-        let payload = json!({
-            "project": project,
-            "model": model,
-            "request": {
-                "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
-                "generationConfig": {
-                    "maxOutputTokens": 16,
-                    "temperature": temp
-                }
-            }
-        });
-        let resp = client
-            .post(format!("{CLOUDCODE_BASE}/v1internal:generateContent"))
-            .bearer_auth(&token)
-            .header("User-Agent", get_cloudcode_user_agent())
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| format!("周激活网络请求失败: {e}"))?;
-
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if status.is_success() {
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            let snap = fetch_account_quota(client, acc).await?;
-            let consumed = snap.seven_day.remaining_pct < 99.99999;
-            last_ok = Some((model.to_string(), snap));
-            if consumed {
-                break;
-            }
-            continue;
-        }
-        if text.contains("TOS_VIOLATION") || text.contains("ACCOUNT_DISABLED") {
-            acc.tos_status = "tos_violation".to_string();
-            acc.tos_reason = Some("Google 服务条款违规封禁 (TOS_VIOLATION)".to_string());
-            return Err("账号触发 TOS_VIOLATION，已中止激活".to_string());
-        }
-        if text.contains("VALIDATION_REQUIRED") {
-            acc.tos_status = "validation_required".to_string();
-            acc.tos_reason = Some("需要完成 Google 账号身份验证".to_string());
-            return Err("账号需要验证，已中止激活".to_string());
-        }
-        if status.as_u16() == 429 {
-            return Err("账号当前受限流 (429)，已跳过激活".to_string());
-        }
-        last_err = format!(
-            "{} HTTP {}: {}",
-            model,
-            status.as_u16(),
-            text.chars().take(160).collect::<String>()
-        );
-    }
-
-    last_ok.ok_or_else(|| format!("轻量激活未找到可用模型: {last_err}"))
+    Err("为保障账号安全，已停用非官方周重置自动推理激活功能".to_string())
 }
 
 
@@ -2867,5 +2778,13 @@ mod tests {
         apply_aicode_scope_status(&mut acc, None);
         assert_eq!(acc.tos_status, "ok");
         assert_eq!(acc.has_aicode_scope, Some(true));
+    }
+
+    #[test]
+    fn test_cloudcode_user_agent_matches_official_format_without_hub_tag() {
+        let ua = get_cloudcode_user_agent();
+        assert!(ua.starts_with("antigravity/"), "unexpected UA: {ua}");
+        assert!(!ua.contains("/hub/"), "UA must not leak third-party hub tag: {ua}");
+        assert!(ua.contains("aidev_client; os_type="), "unexpected UA: {ua}");
     }
 }

@@ -143,7 +143,6 @@ async fn migrate_legacy_accounts(
     if res.imported > 0 {
         let st = state.inner().clone();
         tauri::async_runtime::spawn(async move {
-            daemon::run_silent_tos_and_quota_check(st.clone()).await;
             let _ = daemon::refresh_instances_cache(&st).await;
         });
     }
@@ -184,8 +183,9 @@ async fn add_account_manual(
         vault::save_vault(&guard)?;
     }
     let st = state.inner().clone();
+    let only_email = verified_email.clone();
     tauri::async_runtime::spawn(async move {
-        daemon::run_silent_tos_and_quota_check(st).await;
+        daemon::run_silent_tos_and_quota_check_for_emails(st, vec![only_email]).await;
     });
     Ok(format!("已验证并保存账号 {verified_email} ({tier})"))
 }
@@ -519,6 +519,32 @@ async fn get_switch_events(limit: Option<usize>) -> Result<Vec<models::SwitchEve
 }
 
 #[tauri::command]
+async fn open_same_account_window(
+    state: State<'_, Arc<SharedState>>,
+    slot_id: String,
+) -> Result<String, String> {
+    let exe_override = state.settings.lock().await.antigravity_path_override.clone();
+    let proxy_url = {
+        let insts = state.cached_instances.lock().await;
+        let email = insts
+            .iter()
+            .find(|i| i.slot_id.eq_ignore_ascii_case(&slot_id))
+            .and_then(|i| i.email.clone());
+        drop(insts);
+        if let Some(em) = email {
+            let v = state.vault.lock().await;
+            v.accounts
+                .iter()
+                .find(|a| a.email.eq_ignore_ascii_case(&em))
+                .and_then(|a| a.proxy_url.clone())
+        } else {
+            None
+        }
+    };
+    instances::open_same_account_window(&slot_id, exe_override.as_deref(), proxy_url.as_deref())
+}
+
+#[tauri::command]
 async fn launch_slot_window(
     state: State<'_, Arc<SharedState>>,
     app: tauri::AppHandle,
@@ -622,8 +648,9 @@ async fn complete_oauth_callback_url(
         vault::save_vault(&guard)?;
     }
     let st = state.inner().clone();
+    let only_email = email.clone();
     tauri::async_runtime::spawn(async move {
-        daemon::run_silent_tos_and_quota_check(st).await;
+        daemon::run_silent_tos_and_quota_check_for_emails(st, vec![only_email]).await;
     });
     Ok(format!("已通过回调链接完成授权并保存账号 {email}"))
 }
@@ -665,8 +692,9 @@ async fn oauth_login_account(state: State<'_, Arc<SharedState>>) -> Result<Strin
         vault::save_vault(&guard)?;
     }
     let st = state.inner().clone();
+    let only_email = email.clone();
     tauri::async_runtime::spawn(async move {
-        daemon::run_silent_tos_and_quota_check(st).await;
+        daemon::run_silent_tos_and_quota_check_for_emails(st, vec![only_email]).await;
     });
     Ok(format!("已通过浏览器授权登录并保存账号 {email}"))
 }
@@ -1763,6 +1791,7 @@ pub fn run() {
             set_agy_shared_server_env,
             get_switch_events,
             launch_slot_window,
+            open_same_account_window,
             focus_instance,
             close_instance,
             sync_primary_layout,

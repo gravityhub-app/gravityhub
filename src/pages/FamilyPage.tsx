@@ -150,7 +150,14 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
   const [activeProfileKey, setActiveProfileKey] = useState<string>('');
   const [board, setBoard] = useState<FamilyBoardResponse | null>(null);
   const [loadingBoard, setLoadingBoard] = useState(false);
+  const [syncCooldownLeft, setSyncCooldownLeft] = useState(0);
   const [showOnboarding, setShowOnboarding] = useState(false);
+
+  useEffect(() => {
+    if (syncCooldownLeft <= 0) return;
+    const t = window.setTimeout(() => setSyncCooldownLeft((v) => Math.max(0, v - 1)), 1000);
+    return () => window.clearTimeout(t);
+  }, [syncCooldownLeft]);
   const [subTab, setSubTab] = useState<'board' | 'manage' | 'audit'>('board');
   const [showLocalOptions, setShowLocalOptions] = useState(false);
   const [previewJson, setPreviewJson] = useState<string | null>(null);
@@ -272,8 +279,15 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
   const syncActiveBoard = useCallback(
     async (gid: string, mid?: string, silent = false, forceHydrateRules = false) => {
       if (!gid || syncingBoardRef.current) return;
+      if (!silent && syncCooldownLeft > 0) {
+        onNotifyRef.current(`手动同步冷却中，请 ${syncCooldownLeft} 秒后再试`);
+        return;
+      }
       syncingBoardRef.current = true;
       setLoadingBoard(true);
+      if (!silent) {
+        setSyncCooldownLeft(60);
+      }
       try {
         const b = await api.syncFamilyGroup(gid, mid);
         setBoard(b);
@@ -288,7 +302,7 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
         setLoadingBoard(false);
       }
     },
-    [hydrateRulesFromBoard, loadLocal],
+    [hydrateRulesFromBoard, loadLocal, syncCooldownLeft],
   );
 
   useEffect(() => {
@@ -754,11 +768,11 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
                 <button
                   type="button"
                   className="btn btn-primary"
-                  disabled={loadingBoard}
+                  disabled={loadingBoard || syncCooldownLeft > 0}
                   onClick={() => syncActiveBoard(activeGroupId, activeMemberId, false)}
                 >
                   <RefreshCw size={13} className={loadingBoard ? 'spin' : ''} />
-                  <span>立即同步</span>
+                  <span>{syncCooldownLeft > 0 ? `冷却 ${syncCooldownLeft}s` : '立即同步'}</span>
                 </button>
               </>
             )}

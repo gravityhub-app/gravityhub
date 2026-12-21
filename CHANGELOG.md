@@ -2,6 +2,14 @@
 
 All notable changes to GravityHub will be documented in this file.
 
+## [0.4.0] - 2026-12-21
+
+### Security & Hardening
+- **Physical Trajectory Isolation & Dedicated `acc-<email>` Slots**: Moved all 12 conversation/trajectory/context directories (`conversations`, `brain`, `chapter_titles`, `annotations`, `context_state`, `worktrees`, `browser_recordings`, `playground`, `knowledge`, `implicit`, `code_tracker`, `scratch`) out of `AGY_SHARED_DIRS` into isolated per-slot directories, retaining only 7 identity-free tool/plugin directories. Legacy Junctions/symlinks are safely detached without touching primary history. Secondary slots now bind to dedicated `acc-<email>` directories with `.slot_account` usage attribution fallback.
+- **Same-Account Native Multi-Window (`--new-window`)**: Added `open_same_account_window` for both Primary Window and active isolated slots so users can run multiple windows on the same account (e.g., local + SSH remote) without creating duplicate isolated profiles.
+- **Outbound Google Hygiene & Anti-Linkage Defaults**: Aligned CloudCode User-Agent to remove the third-party `/hub/` marker; permanently disabled `weekly_warmup` generative inference and `generateContent("ping")` TOS probes (read-only checks only); restricted background quota polling strictly to active running windows (35-55m jittered interval, 30m cache TTL, zero background calls for unopened standby/family accounts); eliminated 4s/8s live-recheck loops via 5m cooldown + backoff; serialized manual quota/action-link refreshes; fixed `orca_sync` to respect per-account Fail-Closed proxies without corrupting live primary credentials.
+- **UI & CLI Safety Hardening**: Defaulted `failover.enabled`, `auto_retry_on_exhausted`, and `realtime_session_sync` to `false` and removed the high-risk auto-failover/retry/cross-window sync strip from Workspace; removed CLI `--conversation` cross-account resume; added explicit confirmation modals before switching Primary or global CLI credentials; tightened Family Group sync intervals (30m active / 2h idle / 60s hard manual cooldown) and added rate limiting on embedded write routes.
+
 ## [0.3.9] - 2026-12-21
 
 ### Added & Fixed

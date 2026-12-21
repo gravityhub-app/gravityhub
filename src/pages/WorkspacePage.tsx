@@ -18,8 +18,8 @@ import {
   Monitor,
   Play,
   Plus,
+  PlusSquare,
   RefreshCw,
-  RotateCcw,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -27,7 +27,6 @@ import {
   Trash2,
   UserPlus,
   X,
-  Zap,
 } from 'lucide-react';
 import { api } from '../api';
 import { AccountJsonModal } from '../components/AccountJsonModal';
@@ -186,6 +185,12 @@ export function WorkspacePage({
     displayName: string;
     email: string;
   } | null>(null);
+  const [confirmPrimarySwitch, setConfirmPrimarySwitch] = useState<{
+    slotId: string;
+    email: string;
+    restart: boolean;
+  } | null>(null);
+  const [confirmCliSwitchEmail, setConfirmCliSwitchEmail] = useState<string | null>(null);
   const [confirmRemoveAccount, setConfirmRemoveAccount] = useState<AccountView | null>(null);
   const [proxyModalAccount, setProxyModalAccount] = useState<AccountView | null>(null);
   const [showAddModal, setShowAddModal] = useState(false);
@@ -368,7 +373,21 @@ export function WorkspacePage({
       });
       return;
     }
+    if (slotId === 'primary') {
+      setConfirmPrimarySwitch({ slotId, email, restart });
+      return;
+    }
     onSwitchSlot(slotId, email, restart);
+  };
+
+  const handleOpenSameAccountWindow = async (slotId: string) => {
+    try {
+      const msg = await api.openSameAccountWindow(slotId);
+      onNotify(msg);
+      await onRefreshInstances();
+    } catch (err) {
+      onNotify(`新开同号窗口失败: ${String(err)}`);
+    }
   };
 
   const openTotpModal = async (email: string) => {
@@ -425,14 +444,18 @@ export function WorkspacePage({
     return snapshot.agy_cli?.email || healthyAccounts[0]?.email || '';
   }, [cliTargetEmail, healthyAccounts, snapshot.agy_cli?.email]);
 
-  const handleSwitchCliAccount = async (restartConvId?: string) => {
+  const handleSwitchCliAccount = async () => {
     if (!effectiveCliTarget) {
       onNotify('请先添加并选择可用账号');
       return;
     }
+    setConfirmCliSwitchEmail(effectiveCliTarget);
+  };
+
+  const executeSwitchCliAccount = async (targetEmail: string) => {
     setCliBusy(true);
     try {
-      const msg = await api.switchAgyCliAccount(effectiveCliTarget, restartConvId);
+      const msg = await api.switchAgyCliAccount(targetEmail);
       onNotify(msg);
       await onRefreshDashboard();
     } catch (err) {
@@ -489,9 +512,6 @@ export function WorkspacePage({
     return healthyAccounts[0]?.email ?? null;
   }, [primaryPreset, healthyAccounts]);
 
-  const { failover } = snapshot.settings;
-  const ultraThreshold = failover.ultra_threshold_pct ?? 2;
-  const allowPrimaryAuto = Boolean(failover.allow_primary_auto_failover);
   const [showSwitchAudit, setShowSwitchAudit] = useState(false);
   const [switchEvents, setSwitchEvents] = useState<SwitchEvent[]>([]);
   const [loadingAudit, setLoadingAudit] = useState(false);
@@ -542,16 +562,9 @@ export function WorkspacePage({
     return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   };
 
-  const updateFailover = (patch: Partial<AppSettings['failover']>) => {
-    onUpdateSettings({
-      ...snapshot.settings,
-      failover: { ...failover, ...patch },
-    });
-  };
-
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-      {/* 1. Running Windows & Auto-Failover Strip */}
+      {/* 1. Running Windows & Isolation Status Strip */}
       <section className="card">
         <div className="section-header">
           <div className="section-title">
@@ -561,7 +574,7 @@ export function WorkspacePage({
               {runningInstancesCount > 0 ? `${runningInstancesCount} 个在线` : '暂无运行中窗口'}
             </span>
             <span className="section-subtitle">
-              支持官方主窗与独立副窗并行调度，自动同步各窗口会话列表
+              跨账号物理隔离轨迹目录，支持同账号原生多开窗口（本机 / SSH 远程）
             </span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -636,7 +649,7 @@ export function WorkspacePage({
           </div>
         )}
 
-        {/* Auto-Failover Policy Strip */}
+        {/* Safety-first Status & Audit Strip (high-risk auto-failover/cross-window sync removed) */}
         <div
           className="sub-card"
           style={{
@@ -646,117 +659,25 @@ export function WorkspacePage({
             flexWrap: 'wrap',
             gap: 12,
             marginBottom: 14,
-            padding: '10px 14px',
+            padding: '9px 14px',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 18, flexWrap: 'wrap' }}>
-            <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={failover.enabled}
-                className={`toggle-switch ${failover.enabled ? 'on' : ''}`}
-                onClick={() => updateFailover({ enabled: !failover.enabled })}
-              />
-              <span style={{ fontWeight: 600 }}>低余量自动切号</span>
-            </label>
-
-            <div
-              style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--text-secondary)' }}
-              title="Pro 付费账号的 5h 配额自动接续阈值（需连续命中并经 Google 实时复核确认）"
-            >
-              <span>Pro 阈值</span>
-              <select
-                className="select"
-                style={{ height: 27, padding: '0 8px' }}
-                value={failover.threshold_pct}
-                onChange={(e) => updateFailover({ threshold_pct: Number(e.target.value) })}
-              >
-                <option value={3}>3%（极限）</option>
-                <option value={5}>5%（省额）</option>
-                <option value={8}>8%（默认）</option>
-                <option value={10}>10%（提前）</option>
-              </select>
-            </div>
-
-            <div
-              style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--text-secondary)' }}
-              title="Ultra 5x/20x 大额账号专属低阈值，避免高额账号过早切走并浪费 Prompt Cache"
-            >
-              <span>Ultra 阈值</span>
-              <select
-                className="select"
-                style={{ height: 27, padding: '0 8px' }}
-                value={ultraThreshold}
-                onChange={(e) => updateFailover({ ultra_threshold_pct: Number(e.target.value) })}
-              >
-                <option value={1}>1%（极保）</option>
-                <option value={2}>2%（推荐）</option>
-                <option value={5}>5%（提前）</option>
-              </select>
-            </div>
-
-            <label
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 6,
-                cursor: 'pointer',
-                color: 'var(--text-secondary)',
-              }}
-              title="默认关闭：保护官方主窗不被后台静默覆写凭据；开启后主窗也会在空闲且通过多方实时核验时自动切号"
-            >
-              <input
-                type="checkbox"
-                checked={allowPrimaryAuto}
-                onChange={(e) => updateFailover({ allow_primary_auto_failover: e.target.checked })}
-              />
-              <ShieldCheck size={12} color={allowPrimaryAuto ? 'var(--accent-primary)' : 'var(--status-ok)'} />
-              <span>主窗允许自动切</span>
-            </label>
-
-            <label
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 6,
-                cursor: 'pointer',
-                color: 'var(--text-secondary)',
-              }}
-              title="仅作用于多开副窗：命中报错横幅后先实时核验 Google 配额，余量充足则原地 Retry 不切号，确认耗尽才切号重试（5 分钟最多 2 次）"
-            >
-              <input
-                type="checkbox"
-                checked={failover.auto_retry_on_exhausted}
-                onChange={(e) => updateFailover({ auto_retry_on_exhausted: e.target.checked })}
-              />
-              <RotateCcw size={12} color="var(--accent-primary)" />
-              <span>限流自动核验重试（副窗）</span>
-            </label>
-
-            <label
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 6,
-                cursor: 'pointer',
-                color: 'var(--text-secondary)',
-              }}
-            >
-              <input
-                type="checkbox"
-                checked={failover.realtime_session_sync}
-                onChange={(e) => updateFailover({ realtime_session_sync: e.target.checked })}
-              />
-              <Zap size={12} color="var(--accent-indigo)" />
-              <span>多窗口会话实时同步</span>
-            </label>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12 }}>
+            <ShieldCheck size={14} color="var(--status-ok)" style={{ flexShrink: 0 }} />
+            <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+              账号防关联保护已启用
+            </span>
+            <span style={{ color: 'var(--text-muted)' }}>
+              已停用自动切号重试、跨窗轨迹同步与后台周激活；未打开的备用号/家庭号零后台 Google 请求
+            </span>
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-              {snapshot.last_sync_event || '六重实时核验保护：未知/抖动绝不盲切，空闲后自动接续'}
-            </span>
+            {snapshot.last_sync_event && (
+              <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                {snapshot.last_sync_event}
+              </span>
+            )}
             <button
               type="button"
               className="btn btn-sm"
@@ -929,7 +850,7 @@ export function WorkspacePage({
                   <span style={{ fontWeight: 600, fontSize: 13 }}>{inst.display_name}</span>
                   {inst.is_primary && <span className="badge badge-info">主账号</span>}
                 </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
                   {inst.pid && (
                     <button
                       type="button"
@@ -941,6 +862,16 @@ export function WorkspacePage({
                       <span>置顶</span>
                     </button>
                   )}
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busyAction !== null}
+                    title="使用同一账号与同一身份目录再开一个原生窗口（适合一窗本机、一窗 SSH 远程）"
+                    onClick={() => handleOpenSameAccountWindow(inst.slot_id)}
+                  >
+                    <PlusSquare size={12} />
+                    <span>新开窗口</span>
+                  </button>
                   <button
                     type="button"
                     className="btn btn-sm"
@@ -1153,7 +1084,7 @@ export function WorkspacePage({
               </div>
             </div>
 
-            {(snapshot.agy_cli.processes.length > 0 || snapshot.agy_cli.recent_conversation_id) && (
+            {snapshot.agy_cli.processes.length > 0 && (
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 11.5 }}>
                 {snapshot.agy_cli.processes.map((proc) => (
                   <div
@@ -1172,48 +1103,8 @@ export function WorkspacePage({
                       PID {proc.pid}
                       {proc.conversation_id ? ` · ${proc.conversation_id.slice(0, 8)}` : ''}
                     </span>
-                    {!snapshot.agy_cli?.shared_server_enabled && proc.conversation_id && healthyAccounts.length > 0 && (
-                      <button
-                        type="button"
-                        className="btn"
-                        style={{ height: 22, padding: '0 6px', fontSize: 11 }}
-                        disabled={cliBusy || !effectiveCliTarget}
-                        title={`写入 ${effectiveCliTarget} 并使用 --conversation=${proc.conversation_id} 重连该终端`}
-                        onClick={() => handleSwitchCliAccount(proc.conversation_id!)}
-                      >
-                        <RefreshCw size={11} />
-                        <span>换号并续聊</span>
-                      </button>
-                    )}
                   </div>
                 ))}
-                {snapshot.agy_cli.processes.length === 0 && snapshot.agy_cli.recent_conversation_id && healthyAccounts.length > 0 && (
-                  <div
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 6,
-                      padding: '3px 8px',
-                      borderRadius: 6,
-                      background: 'var(--bg-muted)',
-                      border: '1px solid var(--border-subtle)',
-                    }}
-                  >
-                    <span className="mono" style={{ color: 'var(--text-muted)' }}>
-                      最近会话 · {snapshot.agy_cli.recent_conversation_id.slice(0, 8)}
-                    </span>
-                    <button
-                      type="button"
-                      className="btn"
-                      style={{ height: 22, padding: '0 6px', fontSize: 11 }}
-                      disabled={cliBusy || !effectiveCliTarget}
-                      onClick={() => handleSwitchCliAccount(snapshot.agy_cli!.recent_conversation_id!)}
-                    >
-                      <Play size={11} />
-                      <span>换号并重连</span>
-                    </button>
-                  </div>
-                )}
               </div>
             )}
           </div>
@@ -2036,6 +1927,11 @@ export function WorkspacePage({
             <p style={{ fontSize: 12.5, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
               将 <strong>{confirmBusySwitch.displayName}</strong> 切换至{' '}
               <strong>{confirmBusySwitch.email}</strong> 可能需要退出并重启该窗口才会生效，是否立即重启？（绝不影响其他窗口）
+              {confirmBusySwitch.slotId === 'primary' && (
+                <div style={{ marginTop: 8, color: 'var(--status-warn)', fontWeight: 500 }}>
+                  主窗共享本机历史会话目录，切号后请新开会话，切勿在上一账号的旧会话中继续发消息。
+                </div>
+              )}
             </p>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <button
@@ -2184,6 +2080,148 @@ export function WorkspacePage({
               >
                 <Trash2 size={13} />
                 <span>确认彻底移除</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Primary Window Switch Modal */}
+      {confirmPrimarySwitch && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 65,
+            background: 'rgba(15, 23, 42, 0.42)',
+            backdropFilter: 'blur(2px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+          onClick={() => setConfirmPrimarySwitch(null)}
+        >
+          <div
+            className="card"
+            style={{ width: 460, maxWidth: '92vw', boxShadow: 'var(--shadow-modal)', display: 'flex', flexDirection: 'column', gap: 12 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="section-header" style={{ marginBottom: 0 }}>
+              <div className="section-title">
+                <ShieldAlert size={16} color="var(--status-warn)" />
+                <span>确认切换主账号窗口</span>
+              </div>
+              <button type="button" className="btn btn-sm" onClick={() => setConfirmPrimarySwitch(null)}>
+                <X size={13} />
+              </button>
+            </div>
+            <div
+              className="sub-card"
+              style={{
+                padding: '10px 12px',
+                fontSize: 12.5,
+                lineHeight: 1.6,
+                color: 'var(--text-secondary)',
+                borderColor: 'rgba(217, 119, 6, 0.35)',
+                background: 'rgba(217, 119, 6, 0.06)',
+              }}
+            >
+              即将把主账号窗口切换至 <strong style={{ color: 'var(--text-primary)' }}>{confirmPrimarySwitch.email}</strong>。
+              主窗共享本机历史会话目录，<strong>切号后请新开会话，切勿在上一账号的旧会话中继续发消息</strong>（避免跨号复用轨迹触发风控）。
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button type="button" className="btn" onClick={() => setConfirmPrimarySwitch(null)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  const target = confirmPrimarySwitch;
+                  setConfirmPrimarySwitch(null);
+                  onSwitchSlot(target.slotId, target.email, target.restart);
+                }}
+              >
+                <ArrowRightLeft size={13} />
+                <span>我已了解，确认切换</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Global CLI Switch Modal */}
+      {confirmCliSwitchEmail && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 65,
+            background: 'rgba(15, 23, 42, 0.42)',
+            backdropFilter: 'blur(2px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+          onClick={() => setConfirmCliSwitchEmail(null)}
+        >
+          <div
+            className="card"
+            style={{ width: 470, maxWidth: '92vw', boxShadow: 'var(--shadow-modal)', display: 'flex', flexDirection: 'column', gap: 12 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="section-header" style={{ marginBottom: 0 }}>
+              <div className="section-title">
+                <ShieldAlert size={16} color="var(--status-warn)" />
+                <span>确认切换全局 CLI 账号</span>
+              </div>
+              <button type="button" className="btn btn-sm" onClick={() => setConfirmCliSwitchEmail(null)}>
+                <X size={13} />
+              </button>
+            </div>
+            <div
+              className="sub-card"
+              style={{
+                padding: '10px 12px',
+                fontSize: 12.5,
+                lineHeight: 1.6,
+                color: 'var(--text-secondary)',
+                borderColor: 'rgba(217, 119, 6, 0.35)',
+                background: 'rgba(217, 119, 6, 0.06)',
+              }}
+            >
+              即将切换全局 <span className="mono">agy</span> CLI 凭据至{' '}
+              <strong style={{ color: 'var(--text-primary)' }}>{confirmCliSwitchEmail}</strong>。
+              全局 CLI 共享本机历史会话目录，<strong>切号后请新开 CLI 会话，切勿使用 --conversation 续聊上一账号历史对话</strong>。
+              {(() => {
+                const primEmail = instanceBySlot.get('primary')?.running
+                  ? instanceBySlot.get('primary')?.email
+                  : null;
+                if (primEmail && primEmail.toLowerCase() !== confirmCliSwitchEmail.toLowerCase()) {
+                  return (
+                    <div style={{ marginTop: 6, color: 'var(--status-warn)', fontWeight: 600 }}>
+                      当前桌面主窗运行账号为 {primEmail}，与目标 CLI 账号不一致；如需长期并用不同账号，建议优先使用独立 cli-* 隔离槽位。
+                    </div>
+                  );
+                }
+                return null;
+              })()}
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button type="button" className="btn" onClick={() => setConfirmCliSwitchEmail(null)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  const targetEmail = confirmCliSwitchEmail;
+                  setConfirmCliSwitchEmail(null);
+                  executeSwitchCliAccount(targetEmail);
+                }}
+              >
+                <ArrowRightLeft size={13} />
+                <span>确认切换 CLI 凭据</span>
               </button>
             </div>
           </div>

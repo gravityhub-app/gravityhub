@@ -359,9 +359,6 @@ export function App() {
                 onRunPeerSync={(forceFull = false) =>
                   runAction('peer-sync', () => api.runPeerSync(forceFull))
                 }
-                onTriggerWeeklyWarmup={() =>
-                  runAction('weekly-warmup', () => api.triggerWeeklyWarmupNow(null))
-                }
                 onSyncSsh={() => runAction('ssh-sync', () => api.syncSshAccounts())}
                 onOpenGuide={() => setShowGuideModal(true)}
                 updateStatus={effectiveUpdateStatus}
