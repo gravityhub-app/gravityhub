@@ -277,9 +277,13 @@ async fn save_json_export_file(filename: String, content: String) -> Result<Stri
 }
 
 #[tauri::command]
-async fn refresh_all_quotas(state: State<'_, Arc<SharedState>>) -> Result<String, String> {
+async fn refresh_all_quotas(
+    state: State<'_, Arc<SharedState>>,
+    active_only: Option<bool>,
+) -> Result<String, String> {
+    let only_active = active_only.unwrap_or(true);
     let (ok_cnt, err_cnt, skipped_cnt) =
-        daemon::refresh_all_quotas_fast(state.inner().clone(), false).await;
+        daemon::refresh_all_quotas_fast(state.inner().clone(), false, only_active).await;
 
     // Also refresh instance cache in parallel
     let st = state.inner().clone();
@@ -287,12 +291,13 @@ async fn refresh_all_quotas(state: State<'_, Arc<SharedState>>) -> Result<String
         let _ = daemon::refresh_instances_cache(&st).await;
     });
 
+    let scope = if only_active { "活跃号配额" } else { "全部正常号配额" };
     if skipped_cnt > 0 {
         Ok(format!(
-            "配额刷新完成：成功 {ok_cnt} 个，失败 {err_cnt} 个（已跳过 {skipped_cnt} 个待验证）"
+            "{scope}刷新完成：成功 {ok_cnt} 个，失败 {err_cnt} 个（已跳过 {skipped_cnt} 个闲置/新鲜/待验证）"
         ))
     } else {
-        Ok(format!("配额刷新完成：成功 {ok_cnt} 个，失败 {err_cnt} 个"))
+        Ok(format!("{scope}刷新完成：成功 {ok_cnt} 个，失败 {err_cnt} 个"))
     }
 }
 
@@ -362,7 +367,7 @@ async fn probe_all_tos(state: State<'_, Arc<SharedState>>) -> Result<String, Str
         return Ok("已有配额或状态体检任务正在运行，请稍候完成后再试".to_string());
     }
     let (checked, err_cnt, skipped) =
-        daemon::refresh_all_quotas_fast(state.inner().clone(), false).await;
+        daemon::refresh_all_quotas_fast(state.inner().clone(), false, false).await;
     let banned = {
         let guard = state.vault.lock().await;
         guard
@@ -388,11 +393,36 @@ async fn probe_all_tos(state: State<'_, Arc<SharedState>>) -> Result<String, Str
 }
 
 #[tauri::command]
+async fn list_conversation_sources(
+    state: State<'_, Arc<SharedState>>,
+) -> Result<Vec<instances::ConversationMigrationSource>, String> {
+    let accounts = state.vault.lock().await.accounts.clone();
+    tokio::task::spawn_blocking(move || instances::list_conversation_migration_sources(&accounts))
+        .await
+        .map_err(|e| format!("读取对话目录失败: {e}"))
+}
+
+#[tauri::command]
+async fn migrate_slot_conversations(
+    source_id: String,
+    target_slot_id: String,
+    rewrite_ids: Option<bool>,
+) -> Result<instances::ConversationMigrationResult, String> {
+    let do_rewrite = rewrite_ids.unwrap_or(true);
+    tokio::task::spawn_blocking(move || {
+        instances::migrate_conversations_one_way(&source_id, &target_slot_id, do_rewrite)
+    })
+    .await
+    .map_err(|e| format!("迁移对话任务异常: {e}"))?
+}
+
+#[tauri::command]
 async fn switch_agy_cli_account(
     state: State<'_, Arc<SharedState>>,
     email: String,
     restart_conversation_id: Option<String>,
 ) -> Result<String, String> {
+    daemon::collect_usage_incremental_now(state.inner(), 0).await;
     instances::switch_agy_cli_account(&state, &email, restart_conversation_id.as_deref()).await
 }
 
@@ -435,6 +465,8 @@ async fn switch_slot_account(
         .map(|q| q.plan_tier.clone())
         .unwrap_or_default();
     let should_restart = restart_primary.unwrap_or(true);
+    // Lock current session attribution right before switching accounts so accounting stays exact even when dormant.
+    daemon::collect_usage_incremental_now(state.inner(), 0).await;
     daemon::mark_slot_switch_started(state.inner(), &slot_id).await;
     let outcome = match instances::switch_slot_account_verified(
         &slot_id,
@@ -1062,6 +1094,7 @@ pub(crate) fn toggle_tray_popover(app: &tauri::AppHandle, click_rect: Option<Rec
     let _ = app.emit_to("tray-popover", "tray-popover-shown", ());
     if let Some(st) = app.try_state::<Arc<SharedState>>() {
         let st_clone = st.inner().clone();
+        daemon::trigger_interactive_wakeup_if_needed(st_clone.clone());
         tauri::async_runtime::spawn(async move {
             let _ = daemon::refresh_instances_cache_throttled(&st_clone, 1200).await;
         });
@@ -1750,9 +1783,7 @@ pub fn run() {
                         let vis = *focused && window.is_visible().unwrap_or(false);
                         st.main_window_visible.store(vis, Ordering::Relaxed);
                         if vis {
-                            let _ = daemon::trigger_foreground_stale_refresh_if_needed(
-                                st.inner().clone(),
-                            );
+                            daemon::trigger_interactive_wakeup_if_needed(st.inner().clone());
                         }
                     }
                 }
@@ -1787,6 +1818,8 @@ pub fn run() {
             get_batch_action_links,
             probe_all_tos,
             switch_slot_account,
+            list_conversation_sources,
+            migrate_slot_conversations,
             switch_agy_cli_account,
             set_agy_shared_server_env,
             get_switch_events,

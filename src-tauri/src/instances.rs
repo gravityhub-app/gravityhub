@@ -3282,6 +3282,527 @@ pub async fn collect_instances(
     (instances, model_name_map)
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ConversationMigrationSource {
+    pub id: String,
+    pub label: String,
+    pub path: String,
+    pub conversation_count: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ConversationMigrationResult {
+    pub copied_conversations: usize,
+    pub skipped_existing: usize,
+    pub rewritten_uuids: usize,
+    pub copied_aux_files: usize,
+    pub message: String,
+}
+
+fn count_conv_dbs(agy_dir: &Path) -> usize {
+    let conv_dir = agy_dir.join("conversations");
+    let Ok(rd) = std::fs::read_dir(conv_dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .filter(|e| {
+            e.path()
+                .extension()
+                .and_then(|x| x.to_str())
+                .map(|x| x.eq_ignore_ascii_case("db"))
+                .unwrap_or(false)
+        })
+        .count()
+}
+
+fn resolve_slot_agy_dir(slot_id: &str) -> Result<PathBuf, String> {
+    let norm = slot_id.trim();
+    if norm.is_empty() {
+        return Err("槽位 ID 不能为空".to_string());
+    }
+    if norm == "primary" {
+        return Ok(paths::real_home_dir().join(".gemini").join("antigravity"));
+    }
+    if norm.contains('/') || norm.contains('\\') || norm.contains("..") {
+        return Err("非法的槽位 ID".to_string());
+    }
+    Ok(paths::instances_root_dir().join(norm).join(".gemini").join("antigravity"))
+}
+
+pub fn list_conversation_migration_sources(
+    accounts: &[AccountRecord],
+) -> Vec<ConversationMigrationSource> {
+    let mut out = Vec::new();
+    let primary_dir = paths::real_home_dir().join(".gemini").join("antigravity");
+    out.push(ConversationMigrationSource {
+        id: "primary".to_string(),
+        label: "主账号窗口 (primary)".to_string(),
+        path: primary_dir.to_string_lossy().to_string(),
+        conversation_count: count_conv_dbs(&primary_dir),
+    });
+
+    let mut seen_ids = std::collections::HashSet::new();
+    seen_ids.insert("primary".to_string());
+
+    if let Ok(rd) = std::fs::read_dir(paths::instances_root_dir()) {
+        let mut entries: Vec<String> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.is_dir() {
+                    e.file_name().to_str().map(|s| s.to_string())
+                } else {
+                    None
+                }
+            })
+            .filter(|name| name.starts_with("acc-") || name.starts_with("slot-"))
+            .collect();
+        entries.sort();
+        for sid in entries {
+            let agy_dir = paths::instances_root_dir().join(&sid).join(".gemini").join("antigravity");
+            let cnt = count_conv_dbs(&agy_dir);
+            let email_hint = accounts
+                .iter()
+                .find(|a| sanitize_account_slot_id(&a.email) == sid)
+                .map(|a| a.email.clone())
+                .or_else(|| {
+                    std::fs::read_to_string(paths::instances_root_dir().join(&sid).join(".slot_account"))
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| s.contains('@'))
+                });
+            let label = match email_hint {
+                Some(em) => format!("{em} ({sid})"),
+                None => sid.clone(),
+            };
+            if seen_ids.insert(sid.clone()) {
+                out.push(ConversationMigrationSource {
+                    id: sid,
+                    label,
+                    path: agy_dir.to_string_lossy().to_string(),
+                    conversation_count: cnt,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn is_uuid36(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, ch) in b.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if *ch != b'-' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn replace_bytes_equal_len(data: &mut [u8], pairs: &[(&[u8], &[u8])]) -> usize {
+    let mut hits = 0usize;
+    for &(from, to) in pairs {
+        if from.len() != to.len() || from.is_empty() || data.len() < from.len() {
+            continue;
+        }
+        let mut i = 0usize;
+        while i + from.len() <= data.len() {
+            if &data[i..i + from.len()] == from {
+                data[i..i + to.len()].copy_from_slice(to);
+                hits += 1;
+                i += to.len();
+            } else {
+                i += 1;
+            }
+        }
+    }
+    hits
+}
+
+fn replace_text_pairs(s: &str, pairs: &[(String, String)]) -> (String, usize) {
+    let mut out = s.to_string();
+    let mut hits = 0usize;
+    for (from, to) in pairs {
+        if from.is_empty() || from == to {
+            continue;
+        }
+        let c = out.matches(from.as_str()).count();
+        if c > 0 {
+            out = out.replace(from.as_str(), to.as_str());
+            hits += c;
+        }
+    }
+    (out, hits)
+}
+
+fn rewrite_conversation_db_uuids(
+    db_path: &Path,
+    old_cid: &str,
+    new_cid: &str,
+) -> Result<usize, String> {
+    let conn = rusqlite::Connection::open(db_path)
+        .map_err(|e| format!("打开目标会话库 {} 失败: {e}", db_path.display()))?;
+    let mut uuid_pairs: Vec<(String, String)> = Vec::new();
+    let mut seen_from = std::collections::HashSet::new();
+    if is_uuid36(old_cid) && old_cid != new_cid {
+        uuid_pairs.push((old_cid.to_lowercase(), new_cid.to_lowercase()));
+        seen_from.insert(old_cid.to_lowercase());
+    }
+
+    let has_table = |name: &str| -> bool {
+        conn.query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1",
+            [name],
+            |_| Ok(true),
+        )
+        .unwrap_or(false)
+    };
+
+    if has_table("trajectory_meta") {
+        let mut meta_rows: Vec<(String, String)> = Vec::new();
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT trajectory_id, cascade_id FROM trajectory_meta")
+        {
+            if let Ok(iter) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                    r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                ))
+            }) {
+                for row in iter.flatten() {
+                    meta_rows.push(row);
+                }
+            }
+        }
+        for (old_tid, old_row_cid) in &meta_rows {
+            let tid_low = old_tid.trim().to_lowercase();
+            if is_uuid36(&tid_low) && seen_from.insert(tid_low.clone()) {
+                let replacement = if tid_low == old_cid.to_lowercase() {
+                    new_cid.to_lowercase()
+                } else {
+                    uuid::Uuid::new_v4().to_string()
+                };
+                uuid_pairs.push((tid_low, replacement));
+            }
+            let cid_low = old_row_cid.trim().to_lowercase();
+            if is_uuid36(&cid_low) && seen_from.insert(cid_low.clone()) {
+                uuid_pairs.push((cid_low, new_cid.to_lowercase()));
+            }
+        }
+
+        // Update primary trajectory_meta rows safely using a lookup map
+        let map: std::collections::HashMap<String, String> = uuid_pairs.iter().cloned().collect();
+        for (old_tid, old_row_cid) in meta_rows {
+            let new_tid = map
+                .get(&old_tid.trim().to_lowercase())
+                .cloned()
+                .unwrap_or_else(|| old_tid.clone());
+            let new_row_cid = map
+                .get(&old_row_cid.trim().to_lowercase())
+                .cloned()
+                .unwrap_or_else(|| new_cid.to_string());
+            conn.execute(
+                "UPDATE trajectory_meta SET trajectory_id = ?1, cascade_id = ?2 WHERE trajectory_id = ?3",
+                rusqlite::params![new_tid, new_row_cid, old_tid],
+            )
+            .map_err(|e| format!("重写 trajectory_meta 失败: {e}"))?;
+        }
+    }
+
+    if uuid_pairs.is_empty() {
+        return Ok(0);
+    }
+
+    let byte_pairs_owned: Vec<(Vec<u8>, Vec<u8>)> = uuid_pairs
+        .iter()
+        .map(|(a, b)| (a.as_bytes().to_vec(), b.as_bytes().to_vec()))
+        .collect();
+    let byte_pairs: Vec<(&[u8], &[u8])> = byte_pairs_owned
+        .iter()
+        .map(|(a, b)| (a.as_slice(), b.as_slice()))
+        .collect();
+
+    let mut total_rewritten = uuid_pairs.len();
+
+    // Rewrite equal-length 36-byte UUIDs inside all protobuf/blob tables without changing varint length prefixes.
+    // Intentionally leaves `gen_metadata` untouched so `usage_tracker` fingerprint deduplication prevents double-counting.
+    let targets: &[(&str, &str, &[&str])] = &[
+        (
+            "steps",
+            "idx",
+            &[
+                "metadata",
+                "error_details",
+                "permissions",
+                "task_details",
+                "render_info",
+                "step_payload",
+            ],
+        ),
+        ("trajectory_metadata_blob", "id", &["data"]),
+        ("executor_metadata", "idx", &["data"]),
+        ("parent_references", "idx", &["data"]),
+        ("battle_mode_infos", "idx", &["data"]),
+    ];
+
+    for (table, pk, cols) in targets {
+        if !has_table(table) {
+            continue;
+        }
+        let mut existing_cols = std::collections::HashSet::new();
+        if let Ok(mut ti) = conn.prepare(&format!("PRAGMA table_info(\"{table}\")")) {
+            if let Ok(iter) = ti.query_map([], |r| r.get::<_, String>(1)) {
+                for name in iter.flatten() {
+                    existing_cols.insert(name);
+                }
+            }
+        }
+        let present_cols: Vec<&str> = cols
+            .iter()
+            .copied()
+            .filter(|c| existing_cols.contains(*c))
+            .collect();
+        if present_cols.is_empty() || !existing_cols.contains(*pk) {
+            continue;
+        }
+        let select_cols = present_cols.join(", ");
+        let sql = format!("SELECT {pk}, {select_cols} FROM {table}");
+        let mut updates: Vec<(rusqlite::types::Value, Vec<(String, rusqlite::types::Value)>)> =
+            Vec::new();
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(row)) = rows.next() {
+                    let Ok(pk_val) = row.get::<_, rusqlite::types::Value>(0) else {
+                        continue;
+                    };
+                    let mut changed_cols = Vec::new();
+                    for (ci, col_name) in present_cols.iter().enumerate() {
+                        let Ok(val) = row.get::<_, rusqlite::types::Value>(ci + 1) else {
+                            continue;
+                        };
+                        match val {
+                            rusqlite::types::Value::Blob(mut bytes) => {
+                                let n = replace_bytes_equal_len(&mut bytes, &byte_pairs);
+                                if n > 0 {
+                                    total_rewritten += n;
+                                    changed_cols.push((
+                                        (*col_name).to_string(),
+                                        rusqlite::types::Value::Blob(bytes),
+                                    ));
+                                }
+                            }
+                            rusqlite::types::Value::Text(text) => {
+                                let (new_text, n) = replace_text_pairs(&text, &uuid_pairs);
+                                if n > 0 {
+                                    total_rewritten += n;
+                                    changed_cols.push((
+                                        (*col_name).to_string(),
+                                        rusqlite::types::Value::Text(new_text),
+                                    ));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !changed_cols.is_empty() {
+                        updates.push((pk_val, changed_cols));
+                    }
+                }
+            }
+        }
+        for (pk_val, cols_vec) in updates {
+            for (col_name, new_val) in cols_vec {
+                let upd_sql = format!("UPDATE {table} SET {col_name} = ?1 WHERE {pk} = ?2");
+                let _ = conn.execute(&upd_sql, rusqlite::params![new_val, pk_val]);
+            }
+        }
+    }
+
+    Ok(total_rewritten)
+}
+
+fn is_text_rewrite_ext(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|x| x.to_str())
+            .map(|x| x.to_ascii_lowercase())
+            .as_deref(),
+        Some("md" | "txt" | "json" | "jsonl" | "yaml" | "yml" | "toml" | "html" | "log")
+    )
+}
+
+fn copy_dir_one_way_with_uuid_rewrite(
+    src_dir: &Path,
+    dst_dir: &Path,
+    uuid_pairs: &[(String, String)],
+) -> usize {
+    if !src_dir.is_dir() {
+        return 0;
+    }
+    let _ = std::fs::create_dir_all(dst_dir);
+    let mut copied = 0usize;
+    let Ok(rd) = std::fs::read_dir(src_dir) else {
+        return 0;
+    };
+    for entry in rd.flatten() {
+        let sp = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let raw_name = entry.file_name().to_string_lossy().to_string();
+        let (new_name, _) = replace_text_pairs(&raw_name, uuid_pairs);
+        let dp = dst_dir.join(new_name);
+        if ft.is_dir() {
+            copied += copy_dir_one_way_with_uuid_rewrite(&sp, &dp, uuid_pairs);
+        } else if ft.is_file() && !dp.exists() {
+            if let Some(parent) = dp.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if !uuid_pairs.is_empty() && is_text_rewrite_ext(&sp) {
+                if let Ok(content) = std::fs::read_to_string(&sp) {
+                    let (rewritten, _) = replace_text_pairs(&content, uuid_pairs);
+                    if std::fs::write(&dp, rewritten).is_ok() {
+                        copied += 1;
+                    }
+                    continue;
+                }
+            }
+            if std::fs::copy(&sp, &dp).is_ok() {
+                copied += 1;
+            }
+        }
+    }
+    copied
+}
+
+pub(crate) fn migrate_conversations_one_way_between_dirs(
+    src_agy_dir: &Path,
+    dst_agy_dir: &Path,
+    rewrite_ids: bool,
+) -> Result<ConversationMigrationResult, String> {
+    if !src_agy_dir.is_dir() {
+        return Err(format!("来源目录不存在: {}", src_agy_dir.display()));
+    }
+    let src_conv = src_agy_dir.join("conversations");
+    let dst_conv = dst_agy_dir.join("conversations");
+    if !src_conv.is_dir() {
+        return Err("来源目录中没有可迁移的 conversations 对话文件夹".to_string());
+    }
+    std::fs::create_dir_all(&dst_conv).map_err(|e| format!("创建目标对话目录失败: {e}"))?;
+    for sub in AGY_ISOLATED_DIRS {
+        let _ = std::fs::create_dir_all(dst_agy_dir.join(sub));
+    }
+
+    let mut copied_conversations = 0usize;
+    let mut skipped_existing = 0usize;
+    let mut rewritten_uuids = 0usize;
+    let mut copied_aux_files = 0usize;
+    let mut cid_map: Vec<(String, String)> = Vec::new();
+
+    let rd = std::fs::read_dir(&src_conv).map_err(|e| format!("读取来源对话目录失败: {e}"))?;
+    for entry in rd.flatten() {
+        let sp = entry.path();
+        if !sp.is_file() {
+            continue;
+        }
+        let is_db = sp
+            .extension()
+            .and_then(|x| x.to_str())
+            .map(|x| x.eq_ignore_ascii_case("db"))
+            .unwrap_or(false);
+        if !is_db {
+            continue;
+        }
+        let old_stem = sp
+            .file_stem()
+            .and_then(|x| x.to_str())
+            .unwrap_or("")
+            .to_string();
+        if old_stem.is_empty() {
+            continue;
+        }
+        if rewrite_ids && is_uuid36(&old_stem) {
+            let new_cid = uuid::Uuid::new_v4().to_string();
+            let dp = dst_conv.join(format!("{new_cid}.db"));
+            std::fs::copy(&sp, &dp)
+                .map_err(|e| format!("复制对话库 {} 失败: {e}", sp.display()))?;
+            let n = rewrite_conversation_db_uuids(&dp, &old_stem, &new_cid)?;
+            rewritten_uuids += n;
+            copied_conversations += 1;
+            cid_map.push((old_stem.to_lowercase(), new_cid));
+        } else {
+            let dp = dst_conv.join(entry.file_name());
+            if dp.exists() {
+                skipped_existing += 1;
+                continue;
+            }
+            std::fs::copy(&sp, &dp)
+                .map_err(|e| format!("复制对话库 {} 失败: {e}", sp.display()))?;
+            copied_conversations += 1;
+        }
+    }
+
+    // One-way copy all remaining 11 isolated trajectory/context subdirectories with UUID rename/rewrite (no symlinks).
+    for sub in AGY_ISOLATED_DIRS {
+        if *sub == "conversations" {
+            continue;
+        }
+        let src_sub = src_agy_dir.join(sub);
+        let dst_sub = dst_agy_dir.join(sub);
+        copied_aux_files += copy_dir_one_way_with_uuid_rewrite(&src_sub, &dst_sub, &cid_map);
+    }
+
+    let message = if rewrite_ids {
+        format!(
+            "单向迁移完成：复制 {copied_conversations} 条对话（重写 {rewritten_uuids} 处 UUID 引用防关联），同步辅助文件 {copied_aux_files} 个，跳过已存在 {skipped_existing} 条（源目录未修改未删除）"
+        )
+    } else {
+        format!(
+            "单向迁移完成：原样复制 {copied_conversations} 条对话，同步辅助文件 {copied_aux_files} 个，跳过已存在 {skipped_existing} 条（源目录未修改未删除）"
+        )
+    };
+
+    Ok(ConversationMigrationResult {
+        copied_conversations,
+        skipped_existing,
+        rewritten_uuids,
+        copied_aux_files,
+        message,
+    })
+}
+
+pub fn migrate_conversations_one_way(
+    source_id: &str,
+    target_slot_id: &str,
+    rewrite_ids: bool,
+) -> Result<ConversationMigrationResult, String> {
+    let src = source_id.trim();
+    let dst = target_slot_id.trim();
+    if src.is_empty() || dst.is_empty() {
+        return Err("请选择有效的来源和目标账号".to_string());
+    }
+    if src == dst {
+        return Err("来源和目标不能是同一个账号目录".to_string());
+    }
+    let src_dir = resolve_slot_agy_dir(src)?;
+    let dst_dir = if dst == "primary" {
+        resolve_slot_agy_dir(dst)?
+    } else {
+        let (_, agy_dir) = prepare_slot_home(dst)?;
+        agy_dir
+    };
+    migrate_conversations_one_way_between_dirs(&src_dir, &dst_dir, rewrite_ids)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3665,5 +4186,103 @@ mod tests {
         acc.has_aicode_scope = Some(true);
         acc.tos_status = "ok".to_string();
         assert!(ensure_account_has_aicode_scope(&acc).is_ok());
+    }
+
+    #[test]
+    fn test_migrate_conversations_one_way_rewrites_uuids_losslessly() {
+        let root = std::env::temp_dir().join(format!(
+            "ghub_conv_mig_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let src_agy = root.join("src");
+        let dst_agy = root.join("dst");
+        let src_conv = src_agy.join("conversations");
+        let src_brain = src_agy.join("brain");
+        std::fs::create_dir_all(&src_conv).unwrap();
+        let old_cid = "11111111-2222-3333-4444-555555555555";
+        let old_tid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        std::fs::create_dir_all(src_brain.join(old_cid)).unwrap();
+        std::fs::write(
+            src_brain.join(old_cid).join("notes.md"),
+            format!("ref={old_cid}"),
+        )
+        .unwrap();
+
+        let src_db = src_conv.join(format!("{old_cid}.db"));
+        {
+            let conn = rusqlite::Connection::open(&src_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT, trajectory_type INTEGER, source INTEGER);
+                 CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB, step_payload BLOB);
+                 CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO trajectory_meta VALUES (?1, ?2, 1, 1)",
+                rusqlite::params![old_tid, old_cid],
+            )
+            .unwrap();
+            let mut blob = b"\x0a\x24".to_vec();
+            blob.extend_from_slice(old_cid.as_bytes());
+            blob.extend_from_slice(b"\x12\x24");
+            blob.extend_from_slice(old_tid.as_bytes());
+            let orig_len = blob.len();
+            conn.execute(
+                "INSERT INTO steps VALUES (1, ?1, ?1)",
+                rusqlite::params![blob],
+            )
+            .unwrap();
+            assert_eq!(orig_len, 76);
+            conn.execute(
+                "INSERT INTO gen_metadata VALUES (1, X'010203', 3)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let res = migrate_conversations_one_way_between_dirs(&src_agy, &dst_agy, true).unwrap();
+        assert_eq!(res.copied_conversations, 1);
+        assert!(res.rewritten_uuids >= 4);
+        assert_eq!(res.copied_aux_files, 1);
+
+        // Source must stay 100% untouched
+        assert!(src_db.exists());
+        assert!(src_brain.join(old_cid).join("notes.md").exists());
+
+        // Destination must have a brand new UUID db & brain folder
+        let dst_dbs: Vec<PathBuf> = std::fs::read_dir(dst_agy.join("conversations"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("db"))
+            .collect();
+        assert_eq!(dst_dbs.len(), 1);
+        let new_cid = dst_dbs[0].file_stem().unwrap().to_string_lossy().to_string();
+        assert_ne!(new_cid, old_cid);
+        assert!(is_uuid36(&new_cid));
+
+        let dst_note = std::fs::read_to_string(dst_agy.join("brain").join(&new_cid).join("notes.md")).unwrap();
+        assert_eq!(dst_note, format!("ref={new_cid}"));
+
+        let conn = rusqlite::Connection::open(&dst_dbs[0]).unwrap();
+        let (got_tid, got_cid): (String, String) = conn
+            .query_row("SELECT trajectory_id, cascade_id FROM trajectory_meta LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_ne!(got_tid, old_tid);
+        assert_eq!(got_cid, new_cid);
+
+        let got_blob: Vec<u8> = conn
+            .query_row("SELECT metadata FROM steps WHERE idx = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(got_blob.len(), 76, "equal-length UUID rewrite must preserve protobuf length prefix");
+        let blob_str = String::from_utf8_lossy(&got_blob);
+        assert!(!blob_str.contains(old_cid));
+        assert!(!blob_str.contains(old_tid));
+        assert!(blob_str.contains(&new_cid));
+        assert!(blob_str.contains(&got_tid));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

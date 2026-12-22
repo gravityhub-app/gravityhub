@@ -2,6 +2,14 @@
 
 All notable changes to GravityHub will be documented in this file.
 
+## [0.4.3] - 2026-12-22
+
+### Added & Hardened
+- **Ultra-Low-Frequency Dormant + On-Demand Wakeup**: Stretched background hot-account quota polling to 12-16h (1-2x/day), Cloud Relay background floor to 6h (30m upload spacing), local usage scanning to 60m, and update checks to 24h. Focusing the main window or opening the tray popover triggers debounced on-demand refreshes (30s usage, 30m active quota, 30m dirty cloud sync, 6h update check).
+- **Exact Accounting Locks & Safe Defaults**: Forced incremental usage scans immediately before desktop/CLI account switches, Family Group reports, and multi-device sync exports so data stays exact even while dormant. Changed `PeerSyncSettings::default().sync_accounts` to `false` to prevent automatic cross-IP `refresh_token` rotation.
+- **Strictly Silent Abnormal Accounts & Layered Refresh**: Removed automatic probing when expanding the abnormal accounts section; split manual refresh into `Refresh Active` (default, active windows/CLI only) and `Refresh All Healthy` (serial slow sweep strictly skipping abnormal/unverified accounts).
+- **One-Way Conversation Migration with Equal-Length UUID Rewrite**: Added `Migrate Conversations` modal and `list_conversation_sources` / `migrate_slot_conversations` commands (plus HTTP bridge routes). Copies all 12 isolated trajectory directories read-only and one-way with zero symlinks, rewriting fresh equal-length 36-byte `cascade_id`/`trajectory_id` UUIDs across SQLite tables/blobs and auxiliary files while leaving `gen_metadata` untouched so usage deduplication prevents double-counting.
+
 ## [0.4.2] - 2026-12-21
 
 ### Fixed & Hardened

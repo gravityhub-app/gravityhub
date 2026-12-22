@@ -45,6 +45,7 @@ pub struct SharedState {
     pub quota_failure_backoff: Mutex<HashMap<String, (u32, i64)>>,
     pub last_live_recheck_at: Mutex<HashMap<String, i64>>,
     pub next_hot_quota_check_at: AtomicI64,
+    pub last_usage_collect_at: AtomicI64,
     pub cli_override_keyring_email: Mutex<Option<String>>,
     pub in_flight_quota_emails: Arc<std::sync::Mutex<HashSet<String>>>,
 }
@@ -117,6 +118,7 @@ impl SharedState {
             quota_failure_backoff: Mutex::new(HashMap::new()),
             last_live_recheck_at: Mutex::new(HashMap::new()),
             next_hot_quota_check_at: AtomicI64::new(0),
+            last_usage_collect_at: AtomicI64::new(0),
             cli_override_keyring_email: Mutex::new(None),
             in_flight_quota_emails: Arc::new(std::sync::Mutex::new(HashSet::new())),
         }
@@ -426,6 +428,13 @@ async fn run_primary_keyring_guard_tick(
 }
 
 async fn run_background_update_tick(state: &Arc<SharedState>) {
+    run_background_update_tick_with_cooldown(state, 24 * 3600).await;
+}
+
+pub async fn run_background_update_tick_with_cooldown(
+    state: &Arc<SharedState>,
+    min_cooldown_secs: i64,
+) {
     let upd_cfg = state.settings.lock().await.update.clone();
     if !upd_cfg.auto_check || upd_cfg.manifest_url.trim().is_empty() {
         return;
@@ -438,7 +447,7 @@ async fn run_background_update_tick(state: &Arc<SharedState>) {
         .last_checked_at
         .or(upd_cfg.last_checked_at)
         .unwrap_or(0);
-    if last_checked > 0 && now_pre.saturating_sub(last_checked) < 6 * 3600 {
+    if last_checked > 0 && now_pre.saturating_sub(last_checked) < min_cooldown_secs {
         return;
     }
     let Ok(status) = crate::updater::check_for_updates(state, None).await else {
@@ -1021,7 +1030,78 @@ pub(crate) fn account_metadata_mutated(
 
 pub(crate) fn next_jittered_hot_interval_secs() -> i64 {
     use rand::Rng;
-    rand::thread_rng().gen_range(2100..=3300) // 35 to 55 minutes
+    rand::thread_rng().gen_range(43200..=57600) // 12 to 16 hours (ultra-low-frequency safety net)
+}
+
+/// Incrementally collect local Antigravity & CLI usage into `usage.db` with optional debounce.
+/// Pass `min_interval_secs = 0` at critical boundaries (account switch / sync / family report)
+/// so attribution and exported totals stay exact even when background scanning is dormant.
+pub async fn collect_usage_incremental_now(state: &Arc<SharedState>, min_interval_secs: i64) {
+    let now = Utc::now().timestamp();
+    let prev = state.last_usage_collect_at.load(Ordering::Relaxed);
+    if min_interval_secs > 0 && prev > 0 && now.saturating_sub(prev) < min_interval_secs {
+        return;
+    }
+    state.last_usage_collect_at.store(now, Ordering::Relaxed);
+    let insts_snap = state.cached_instances.lock().await.clone();
+    let pairs = collect_attribution_pairs(&insts_snap);
+    let mmap_snap = state.model_name_map.lock().await.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if !pairs.is_empty() {
+            let _ = usage_tracker::record_session_accounts(&pairs);
+        }
+        let cli_pairs = collect_cli_attribution_pairs();
+        if !cli_pairs.is_empty() {
+            let _ = usage_tracker::record_session_accounts(&cli_pairs);
+        }
+        let _ = usage_tracker::collect_official_usage(None, &mmap_snap);
+    })
+    .await;
+}
+
+/// Unified on-demand wakeup invoked when the user actively opens/focuses the main window OR opens the tray popover.
+/// Each sub-task enforces its own cooldown/single-flight lock so repeated clicks never spam Google/Cloudflare/GitHub.
+pub fn trigger_interactive_wakeup_if_needed(state: Arc<SharedState>) {
+    // 1. Local incremental usage scan (<15ms, 30s debounce)
+    let st_usage = state.clone();
+    crate::runtime::spawn(async move {
+        collect_usage_incremental_now(&st_usage, 30).await;
+    });
+
+    if state.readonly_mode.load(Ordering::Relaxed) {
+        return;
+    }
+
+    // 2. Active-window hot account quota refresh (30m cooldown, single-flight)
+    let _ = trigger_foreground_stale_refresh_if_needed(state.clone());
+
+    // 3. Cloud Relay sync on interaction (only if enabled, dirty, and >=30m since last sync)
+    let st_sync = state.clone();
+    crate::runtime::spawn(async move {
+        let ps = st_sync.settings.lock().await.peer_sync.clone();
+        if !ps.auto_sync_enabled || ps.sync_mode != "cloud" {
+            return;
+        }
+        if ps.cloud_relay_url.trim().is_empty() || ps.cloud_sync_code.trim().is_empty() {
+            return;
+        }
+        let now = Utc::now().timestamp();
+        if let Some(last) = ps.last_sync_at {
+            if last > 0 && now.saturating_sub(last) < 1800 {
+                return;
+            }
+        }
+        if !crate::peer_sync::should_poll_cloud_relay_auto(&st_sync, now).await {
+            return;
+        }
+        let _ = crate::peer_sync::run_peer_bidirectional_sync(&st_sync, false).await;
+    });
+
+    // 4. Update check on interaction (6h cooldown)
+    let st_upd = state.clone();
+    crate::runtime::spawn(async move {
+        run_background_update_tick_with_cooldown(&st_upd, 6 * 3600).await;
+    });
 }
 
 pub(crate) async fn stagger_delay_ms(min_ms: u64, max_ms: u64) {
@@ -1516,9 +1596,12 @@ pub async fn run_silent_tos_and_quota_check(state: Arc<SharedState>) {
 /// Conservative manual batch quota refresh: strictly serial (concurrency = 1),
 /// staggered random jitter (1.5-3.0s), hot-first ordering, skips accounts refreshed within 5 minutes,
 /// and incremental vault flush so running accounts appear immediately.
+/// When `active_only` is true, refreshes ONLY healthy accounts bound to running windows or the active `agy` CLI
+/// (zero outbound requests to idle standby accounts or abnormal/invalid accounts).
 pub async fn refresh_all_quotas_fast(
     state: Arc<SharedState>,
     include_validation_required: bool,
+    active_only: bool,
 ) -> (usize, usize, usize) {
     let Ok(_guard) = state.full_quota_refresh_lock.try_lock() else {
         return (0, 0, 0);
@@ -1532,7 +1615,15 @@ pub async fn refresh_all_quotas_fast(
     };
     let family_emails = HashSet::new();
     let now = Utc::now().timestamp();
-    let hot_set = collect_hot_account_emails(&accounts, &insts, false, &family_emails, now);
+    let mut hot_set = collect_hot_account_emails(&accounts, &insts, false, &family_emails, now);
+    if active_only {
+        if let Some(cli_em) = instances::read_primary_cli_email() {
+            let norm = cli_em.trim().to_lowercase();
+            if norm.contains('@') {
+                hot_set.insert(norm);
+            }
+        }
+    }
 
     let mut targets: Vec<(bool, AccountRecord)> = Vec::new();
     let mut skipped_cnt = 0usize;
@@ -1549,6 +1640,11 @@ pub async fn refresh_all_quotas_fast(
             continue;
         }
         let key = acc.email.trim().to_lowercase();
+        let is_hot = hot_set.contains(&key);
+        if active_only && !is_hot {
+            skipped_cnt += 1;
+            continue;
+        }
         if backoff_snap
             .get(&key)
             .map(|(_, until)| now < *until)
@@ -2208,7 +2304,7 @@ pub async fn refresh_instances_cache_throttled(
 /// 2. Cross-window realtime sidebar session sync via `LoadTrajectory` every ~10s
 /// 3. Periodic official usage collection from `~/.gemini/antigravity/conversations/*.db`
 pub fn spawn_background_daemon(state: Arc<SharedState>) {
-    // 0. Hot-tier startup refresh: only refresh hot accounts with staggered pacing (idle standby accounts stay untouched)
+    // 0. Hot-tier startup refresh: only fire when main window is actually visible (background tray boot = 0 calls).
     let state_boot = state.clone();
     state.next_hot_quota_check_at.store(
         Utc::now().timestamp() + next_jittered_hot_interval_secs(),
@@ -2217,7 +2313,9 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
     if !state.readonly_mode.load(Ordering::Relaxed) {
         crate::runtime::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(8)).await;
-            run_hot_quota_check(state_boot).await;
+            if state_boot.main_window_visible.load(Ordering::Relaxed) {
+                run_hot_quota_check(state_boot).await;
+            }
         });
     }
 
@@ -2258,8 +2356,9 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
             tick += 1;
 
             let is_readonly = state.readonly_mode.load(Ordering::Relaxed);
-            // Overdue reset-window watch (~10m) for actively running accounts only
-            if !is_readonly && tick % 150 == 0 {
+            let is_visible = state.main_window_visible.load(Ordering::Relaxed);
+            // Overdue reset-window watch (~10m) only while user is actively viewing the main window (hidden in tray = 0 calls)
+            if !is_readonly && is_visible && tick % 150 == 0 {
                 let st = state.clone();
                 let att = overdue_refresh_attempts.clone();
                 crate::runtime::spawn(async move {
@@ -2290,15 +2389,15 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
                 }
             }
 
-            // Background update check (16s after startup, then every 6 hours) & optional silent auto-install
-            if !is_readonly && (tick == 4 || tick % 5400 == 0) {
+            // Background update check safety net (every 24 hours; interactive wakeup handles 6h on-demand checks)
+            if !is_readonly && tick % 21600 == 0 {
                 let st = state.clone();
                 crate::runtime::spawn(async move {
                     run_background_update_tick(&st).await;
                 });
             }
 
-            // Jittered 35-55 minute hot-tier quota watch (zero automatic polling of idle standby accounts)
+            // Ultra-low-frequency 12-16 hour hot-tier quota safety net (1-2x/day; interactive wakeup handles on-demand refresh)
             let now_loop = Utc::now().timestamp();
             if !is_readonly && now_loop >= state.next_hot_quota_check_at.load(Ordering::Relaxed) {
                 state
@@ -2310,7 +2409,7 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
                 });
             }
 
-            // Periodic silent multi-device encrypted sync (cloud mode floored at 15m; silently skips if offline)
+            // Periodic silent multi-device encrypted sync (cloud mode floored at 6h safety net; interactive wakeup handles 30m)
             {
                 let ps = state.settings.lock().await.peer_sync.clone();
                 let direct_ready = ps.sync_mode != "cloud"
@@ -2320,7 +2419,7 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
                     && !ps.cloud_relay_url.trim().is_empty()
                     && !ps.cloud_sync_code.trim().is_empty();
                 let is_cloud = cloud_ready && ps.sync_mode == "cloud";
-                let min_mins = if is_cloud { 15 } else { 1 };
+                let min_mins = if is_cloud { 360 } else { 15 };
                 let interval_ticks = (ps.auto_sync_interval_mins.max(min_mins) * 15).max(15);
                 if ps.auto_sync_enabled && (direct_ready || cloud_ready) && tick % interval_ticks == 0 {
                     let st = state.clone();
@@ -3105,17 +3204,9 @@ pub fn spawn_background_daemon(state: Arc<SharedState>) {
                 }
             }
 
-            // 3. Collect official local Antigravity usage incrementally every ~24s (<15ms thanks to scanned_files mtime cache!)
-            if tick % 6 == 0 {
-                let mmap_snap = state.model_name_map.lock().await.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    let cli_pairs = collect_cli_attribution_pairs();
-                    if !cli_pairs.is_empty() {
-                        let _ = usage_tracker::record_session_accounts(&cli_pairs);
-                    }
-                    usage_tracker::collect_official_usage(None, &mmap_snap)
-                })
-                .await;
+            // 3. Dormant 60-minute usage fallback (primary scans happen on-demand on window/tray open, switch, and before sync/report)
+            if tick % 900 == 0 {
+                collect_usage_incremental_now(&state, 60).await;
             }
         }
     });
@@ -3766,7 +3857,7 @@ mod tests {
         let mut seen = HashSet::new();
         for _ in 0..20 {
             let secs = next_jittered_hot_interval_secs();
-            assert!((2100..=3300).contains(&secs));
+            assert!((43200..=57600).contains(&secs));
             seen.insert(secs);
         }
         assert!(seen.len() >= 2, "hot interval should be jittered, not fixed");

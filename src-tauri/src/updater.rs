@@ -36,6 +36,16 @@ pub fn current_platform_key() -> String {
 pub fn builtin_changelog() -> Vec<ReleaseChangelogEntry> {
     vec![
         ReleaseChangelogEntry {
+            version: "0.4.3".to_string(),
+            published_at: "2026-12-22".to_string(),
+            title: "Ultra-Low-Frequency On-Demand Wakeup, Exact Pre-Sync Accounting & One-Way Chat Migration with UUID Rewrite".to_string(),
+            notes: vec![
+                "Switched to an ultra-low-frequency dormant + on-demand wakeup architecture: background hot-account quota polling stretched to 12-16h (1-2x/day), Cloud Relay background floor to 6h (30m min upload spacing), local usage scanning to 60m fallback, and update checks to 24h; focusing the main window or opening the tray popover wakes lightweight debounced refreshes (30s usage, 30m active quota, 30m dirty cloud sync, 6h update check)".to_string(),
+                "Guaranteed 100% exact accounting and sync accuracy by forcing incremental usage scans immediately before account switches (desktop & CLI), Family Group reports, and multi-device sync exports; defaulted `peer_sync.sync_accounts` to `false` so new setups only sync usage ledgers automatically without rotating refresh tokens across IPs".to_string(),
+                "Made abnormal-account expansion strictly read-only (zero auto-probes on expand), split quota refresh into `Refresh Active` (default, active windows/CLI only) and `Refresh All Healthy` (serial slow sweep skipping abnormal/unverified accounts), and added one-way `Migrate Conversations` with equal-length UUID rewriting (`cascade_id` & `trajectory_id`) across all 12 isolated trajectory directories while preserving protobuf framing and `gen_metadata` deduplication".to_string(),
+            ],
+        },
+        ReleaseChangelogEntry {
             version: "0.4.2".to_string(),
             published_at: "2026-12-21".to_string(),
             title: "Round 5/6 Deep Hardening: Origin-Scoped Manifest Auth, Real Metadata TTL & Strict Read-Only Paths".to_string(),

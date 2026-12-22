@@ -89,8 +89,8 @@ static CLOUD_LAST_UPLOAD_AT: Lazy<Mutex<HashMap<String, i64>>> =
     Lazy::new(|| Mutex::new(load_cloud_relay_state().last_upload_at));
 static CLOUD_SYNC_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
 
-const CLOUD_IDLE_POLL_INTERVAL_SECS: i64 = 1800;
-const CLOUD_MIN_AUTO_UPLOAD_INTERVAL_SECS: i64 = 900;
+const CLOUD_IDLE_POLL_INTERVAL_SECS: i64 = 21600; // 6h background safety net
+const CLOUD_MIN_AUTO_UPLOAD_INTERVAL_SECS: i64 = 1800; // 30m minimum auto-upload spacing
 
 fn should_skip_cloud_upload(
     force_full_usage: bool,
@@ -860,6 +860,7 @@ pub async fn run_cloud_relay_sync(
             (Vec::new(), HashMap::new())
         };
     let local_usage = if cfg.sync_usage {
+        crate::daemon::collect_usage_incremental_now(state, 10).await;
         tokio::task::spawn_blocking(|| usage_tracker::export_usage_sync_bundle(0))
             .await
             .map_err(|e| format!("导出本地用量失败: {e}"))??
@@ -1011,6 +1012,7 @@ pub async fn run_peer_bidirectional_sync(
         };
 
     let local_usage = if cfg.sync_usage {
+        crate::daemon::collect_usage_incremental_now(state, 10).await;
         tokio::task::spawn_blocking(move || usage_tracker::export_usage_sync_bundle(since_ts))
             .await
             .map_err(|e| format!("导出本地用量失败: {e}"))??
@@ -1126,13 +1128,14 @@ mod tests {
 
     #[test]
     fn test_cloud_relay_auto_upload_min_interval_guard() {
-        assert_eq!(CLOUD_MIN_AUTO_UPLOAD_INTERVAL_SECS, 900);
+        assert_eq!(CLOUD_MIN_AUTO_UPLOAD_INTERVAL_SECS, 1800);
+        assert_eq!(CLOUD_IDLE_POLL_INTERVAL_SECS, 21600);
         // Same signature -> always skipped when not forced and slot exists
         assert!(should_skip_cloud_upload(false, true, Some("sig1"), "sig1", Some(100), 5000).is_some());
-        // Different signature within 15m -> skipped to protect Cloudflare KV write quota
-        assert!(should_skip_cloud_upload(false, true, Some("sig1"), "sig2", Some(1000), 1500).is_some());
-        // Different signature after 15m -> allowed
-        assert!(should_skip_cloud_upload(false, true, Some("sig1"), "sig2", Some(1000), 1900).is_none());
+        // Different signature within 30m -> skipped to protect Cloudflare KV write quota
+        assert!(should_skip_cloud_upload(false, true, Some("sig1"), "sig2", Some(1000), 2500).is_some());
+        // Different signature after 30m -> allowed
+        assert!(should_skip_cloud_upload(false, true, Some("sig1"), "sig2", Some(1000), 2800).is_none());
         // Missing cloud slot or forced manual full sync -> always allowed
         assert!(should_skip_cloud_upload(false, false, Some("sig1"), "sig1", Some(1000), 1005).is_none());
         assert!(should_skip_cloud_upload(true, true, Some("sig1"), "sig1", Some(1000), 1005).is_none());

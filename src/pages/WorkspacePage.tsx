@@ -9,6 +9,7 @@ import {
   Copy,
   ExternalLink,
   Focus,
+  FolderSync,
   Globe,
   History,
   KeyRound,
@@ -40,7 +41,7 @@ import type { Account2FA, AccountView, AppSettings, DashboardSnapshot, NamedQuot
 interface WorkspacePageProps {
   snapshot: DashboardSnapshot;
   busyAction: string | null;
-  onRefreshQuotas: () => void;
+  onRefreshQuotas: (activeOnly?: boolean) => void;
   onRecheckAccount: (email: string) => void;
   onOAuthLogin: () => void;
   onMigrateLegacy: () => void;
@@ -174,6 +175,14 @@ export function WorkspacePage({
   const [linkBusyKey, setLinkBusyKey] = useState<string | null>(null);
   const [copiedLinkKey, setCopiedLinkKey] = useState<string | null>(null);
   const [liveCheckedAtMap, setLiveCheckedAtMap] = useState<Record<string, number>>({});
+  const [showMigrateConvModal, setShowMigrateConvModal] = useState(false);
+  const [convSources, setConvSources] = useState<
+    Array<{ id: string; label: string; path: string; conversation_count: number }>
+  >([]);
+  const [migSourceId, setMigSourceId] = useState('primary');
+  const [migTargetId, setMigTargetId] = useState('');
+  const [migRewriteIds, setMigRewriteIds] = useState(true);
+  const [migBusy, setMigBusy] = useState(false);
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), showAbnormal ? 1000 : 30000);
@@ -262,50 +271,53 @@ export function WorkspacePage({
   };
 
   const handleToggleAbnormal = () => {
-    const nextOpen = !showAbnormal;
-    setShowAbnormal(nextOpen);
-    if (!nextOpen || linkBusyKey !== null) return;
-    // Lazy on-expand refresh: only when user opens the abnormal list AND there is at least
-    // one expired/missing validation or missing appeal link. Collapsed = zero background traffic.
-    const nowSec = Math.floor(Date.now() / 1000);
-    const hasStaleActionLink = abnormalAccounts.some((acc) => {
-      if (acc.tos_status === 'validation_required') {
-        const checkedAt = liveCheckedAtMap[acc.email.toLowerCase()] ?? acc.tos_checked_at;
-        return !acc.appeal_url || !checkedAt || nowSec - checkedAt >= VALIDATION_LINK_FRESH_SECS;
-      }
-      if (acc.tos_status === 'tos_violation' || acc.tos_status === 'suspended') {
-        return !acc.appeal_url;
-      }
-      return false;
-    });
-    if (!hasStaleActionLink) return;
+    // Strictly read-only toggle: expanding abnormal accounts never triggers automatic Google probes.
+    // Users explicitly click a single account's "Recheck" or "Copy Link" button when needed.
+    setShowAbnormal((prev) => !prev);
+  };
 
-    setLinkBusyKey('expand:refresh');
-    api
-      .getBatchActionLinks('all', false)
-      .then(async (res) => {
-        const updates: Record<string, number> = {};
-        for (const it of res.items) {
-          if (it.checked_at) {
-            updates[it.email.toLowerCase()] = it.checked_at;
-          }
-        }
-        if (Object.keys(updates).length > 0) {
-          setLiveCheckedAtMap((prev) => ({ ...prev, ...updates }));
-        }
-        if (res.recovered_count > 0) {
-          onNotify(`展开复核：已有 ${res.recovered_count} 个账号恢复可用`);
-        }
-        if (res.refreshed_count > 0 || res.recovered_count > 0) {
-          await onRefreshDashboard();
-        }
-      })
-      .catch(() => {
-        // Quiet failure on auto-expand refresh; user can still click copy/recheck explicitly
-      })
-      .finally(() => {
-        setLinkBusyKey((cur) => (cur === 'expand:refresh' ? null : cur));
-      });
+  const openMigrateConvModal = async () => {
+    setShowMigrateConvModal(true);
+    try {
+      const list = await api.listConversationSources();
+      setConvSources(list);
+      const firstSrc = list.find((s) => s.conversation_count > 0)?.id || list[0]?.id || 'primary';
+      setMigSourceId(firstSrc);
+      const fallbackTarget =
+        healthyAccounts.find((a) => `acc-${a.email.toLowerCase().replace(/[^a-z0-9.@_-]/g, '_')}` !== firstSrc)?.email ||
+        healthyAccounts[0]?.email ||
+        '';
+      setMigTargetId(fallbackTarget);
+    } catch (err) {
+      onNotify(`读取对话目录失败: ${String(err)}`);
+    }
+  };
+
+  const toSlotIdForEmail = (email: string) =>
+    email === 'primary'
+      ? 'primary'
+      : `acc-${email.trim().toLowerCase().replace(/[^a-z0-9.@_-]/g, '_')}`;
+
+  const handleRunMigrateConversations = async () => {
+    if (!migSourceId || !migTargetId) {
+      onNotify('请选择来源目录和目标账号');
+      return;
+    }
+    const targetSlot = toSlotIdForEmail(migTargetId);
+    if (targetSlot === migSourceId) {
+      onNotify('来源和目标不能是同一个账号目录');
+      return;
+    }
+    setMigBusy(true);
+    try {
+      const res = await api.migrateConversations(migSourceId, targetSlot, migRewriteIds);
+      onNotify(res.message);
+      setShowMigrateConvModal(false);
+    } catch (err) {
+      onNotify(`迁移对话失败: ${String(err)}`);
+    } finally {
+      setMigBusy(false);
+    }
   };
 
   const handleBatchCopyLinks = async (kind: 'validation' | 'appeal' | 'all') => {
@@ -609,6 +621,16 @@ export function WorkspacePage({
             >
               <LayoutPanelTop size={13} />
               <span>{busyAction === 'layout' ? '同步中...' : '同步主窗布局'}</span>
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={busyAction !== null}
+              onClick={openMigrateConvModal}
+              title="将某个账号目录下的对话历史一次性单向复制到目标账号（默认自动重写全新 UUID，断开旧号关联）"
+            >
+              <FolderSync size={13} />
+              <span>迁移对话</span>
             </button>
             <button
               type="button"
@@ -1214,10 +1236,20 @@ export function WorkspacePage({
               type="button"
               className="btn btn-sm"
               disabled={busyAction !== null}
-              onClick={onRefreshQuotas}
+              onClick={() => onRefreshQuotas(true)}
+              title="仅刷新当前运行中窗口及 CLI 绑定的正常活跃号（不扫闲置备用号与失效号）"
             >
               <RefreshCw size={13} />
-              <span>{busyAction === 'quota' ? '刷新中...' : '刷新配额'}</span>
+              <span>{busyAction === 'quota' ? '刷新中...' : '刷新活跃号'}</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={busyAction !== null}
+              onClick={() => onRefreshQuotas(false)}
+              title="串行慢速刷新全部正常账号（严格跳过失效/待验证/5分钟内刚刷过的账号）"
+            >
+              <span>全池慢刷</span>
             </button>
           </div>
         </div>
@@ -2256,10 +2288,138 @@ export function WorkspacePage({
           onSave={async (secret, codes) => {
             await api.saveAccount2FA(totpModal.email, secret, codes);
             setTotpModal(null);
-            onRefreshQuotas();
+            onRefreshQuotas(true);
           }}
           onClose={() => setTotpModal(null)}
         />
+      )}
+      {/* One-Way Conversation Migration Modal with Equal-Length UUID Rewrite */}
+      {showMigrateConvModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 90,
+            background: 'rgba(15, 23, 42, 0.48)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 16,
+          }}
+          onClick={() => !migBusy && setShowMigrateConvModal(false)}
+        >
+          <div
+            className="card"
+            style={{ width: '100%', maxWidth: 480, display: 'flex', flexDirection: 'column', gap: 14 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600, fontSize: 15 }}>
+                <FolderSync size={16} color="var(--accent-primary)" />
+                <span>单向迁移对话历史</span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={migBusy}
+                onClick={() => setShowMigrateConvModal(false)}
+                aria-label="关闭"
+              >
+                <X size={13} />
+              </button>
+            </div>
+
+            <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', lineHeight: 1.55 }}>
+              采用只读单向复制，不修改也不删除来源目录备份，不建立任何双向软链接。迁移后如需在目标窗口看到列表，重启一次目标窗口即可。
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                <span style={{ color: 'var(--text-muted)' }}>来源目录</span>
+                <select
+                  className="input"
+                  value={migSourceId}
+                  disabled={migBusy}
+                  onChange={(e) => setMigSourceId(e.target.value)}
+                >
+                  {convSources.length === 0 ? (
+                    <option value="primary">主账号窗口 (primary)</option>
+                  ) : (
+                    convSources.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.label} · {s.conversation_count} 条对话
+                      </option>
+                    ))
+                  )}
+                </select>
+              </label>
+
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                <span style={{ color: 'var(--text-muted)' }}>目标账号</span>
+                <select
+                  className="input"
+                  value={migTargetId}
+                  disabled={migBusy}
+                  onChange={(e) => setMigTargetId(e.target.value)}
+                >
+                  <option value="primary">主账号窗口 (primary)</option>
+                  {healthyAccounts.map((a) => (
+                    <option key={a.email} value={a.email}>
+                      {a.email}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: 8,
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  background: 'var(--bg-surface-muted)',
+                  border: '1px solid var(--border-subtle)',
+                  fontSize: 12,
+                  cursor: migBusy ? 'not-allowed' : 'pointer',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={migRewriteIds}
+                  disabled={migBusy}
+                  onChange={(e) => setMigRewriteIds(e.target.checked)}
+                  style={{ marginTop: 2 }}
+                />
+                <span style={{ lineHeight: 1.5, color: 'var(--text-secondary)' }}>
+                  自动重写全新对话 ID（等长替换 cascade_id 与 trajectory_id，不破坏二进制格式且不重复计算费用，推荐）
+                </span>
+              </label>
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
+              <button
+                type="button"
+                className="btn"
+                disabled={migBusy}
+                onClick={() => setShowMigrateConvModal(false)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={migBusy || !migSourceId || !migTargetId}
+                onClick={handleRunMigrateConversations}
+              >
+                <FolderSync size={13} />
+                <span>{migBusy ? '迁移中...' : '开始单向迁移'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
       )}
       {/* Per-Account Proxy Modal */}
       {proxyModalAccount && (

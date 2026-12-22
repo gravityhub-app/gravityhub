@@ -269,7 +269,9 @@ export function App() {
               <WorkspacePage
                 snapshot={snapshot}
                 busyAction={busyAction}
-                onRefreshQuotas={() => runAction('quota', () => api.refreshQuotas())}
+                onRefreshQuotas={(activeOnly = true) =>
+                  runAction('quota', () => api.refreshQuotas(activeOnly))
+                }
                 onRecheckAccount={(email) =>
                   runAction(`recheck:${email}`, () => api.recheckAccount(email))
                 }

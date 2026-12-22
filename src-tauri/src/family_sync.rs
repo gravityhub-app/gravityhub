@@ -871,6 +871,8 @@ async fn build_report_payload_inner(
     } else {
         now - 7 * 86400
     };
+    // Force an incremental local DB scan right before aggregating hourly buckets so reporting is exact even when dormant.
+    crate::daemon::collect_usage_incremental_now(state, 10).await;
     let bound_email = profile.bound_email.clone();
     let all_buckets: Vec<FamilyHourlyBucketRow> = tokio::task::spawn_blocking(move || {
         usage_tracker::query_account_hourly_buckets_since(&bound_email, since_ts)

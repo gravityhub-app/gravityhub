@@ -213,6 +213,33 @@ async fn api_instances(State(state): State<Arc<SharedState>>) -> Json<Value> {
     }))
 }
 
+async fn api_list_conversation_sources(
+    State(state): State<Arc<SharedState>>,
+) -> Json<Value> {
+    let accounts = state.vault.lock().await.accounts.clone();
+    match tokio::task::spawn_blocking(move || instances::list_conversation_migration_sources(&accounts)).await {
+        Ok(sources) => Json(json!({ "ok": true, "sources": sources })),
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string(), "sources": [] })),
+    }
+}
+
+async fn api_migrate_conversations(
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let source_id = body.get("source_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let target_slot_id = body.get("target_slot_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let rewrite_ids = body.get("rewrite_ids").and_then(|v| v.as_bool()).unwrap_or(true);
+    match tokio::task::spawn_blocking(move || {
+        instances::migrate_conversations_one_way(&source_id, &target_slot_id, rewrite_ids)
+    })
+    .await
+    {
+        Ok(Ok(res)) => (StatusCode::OK, Json(json!({ "ok": true, "result": res }))),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))),
+    }
+}
+
 async fn api_switch_account(
     State(state): State<Arc<SharedState>>,
     Json(body): Json<Value>,
@@ -379,6 +406,7 @@ async fn api_switch_account(
         .map(|q| q.plan_tier.clone())
         .unwrap_or_default();
 
+    daemon::collect_usage_incremental_now(&state, 0).await;
     daemon::mark_slot_switch_started(&state, &target_slot).await;
     match instances::switch_slot_account_verified(
         &target_slot,
@@ -1059,8 +1087,13 @@ async fn api_refresh_quotas(
         .get("include_validation")
         .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    let active_only = params
+        .get("active_only")
+        .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let (ok_cnt, err_cnt, skipped_cnt) =
-        crate::daemon::refresh_all_quotas_fast(state.clone(), include_validation).await;
+        crate::daemon::refresh_all_quotas_fast(state.clone(), include_validation, active_only)
+            .await;
     let accounts = state.vault.lock().await.accounts.clone();
     let sample: Vec<Value> = accounts
         .iter()
@@ -2137,6 +2170,8 @@ pub fn spawn_http_bridge(state: Arc<SharedState>, app_handle: crate::runtime::Ap
             .route("/api/switch_events", get(api_switch_events))
             .route("/api/agy/launch", post(api_launch_slot))
             .route("/api/slots/new-window", post(api_open_same_account_window))
+            .route("/api/conversations/sources", get(api_list_conversation_sources))
+            .route("/api/conversations/migrate", post(api_migrate_conversations))
             .route("/api/cli/slots", get(api_list_cli_slots))
             .route("/api/cli/slot", post(api_prepare_cli_slot))
             .route("/api/orca/accounts", get(api_orca_accounts))

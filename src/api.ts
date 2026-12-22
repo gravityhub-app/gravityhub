@@ -452,7 +452,7 @@ function buildPreviewSnapshot(): DashboardSnapshot {
       next_trigger_at: now + 780,
       next_target_email: 'sam.wu@example.dev',
     },
-    app_version: '0.4.2',
+    app_version: '0.4.3',
     update_status: buildPreviewUpdateStatus(),
     agy_cli: {
       installed: true,
@@ -515,7 +515,7 @@ function buildPreviewUpdateStatus(): UpdateStatus {
   const now = Math.floor(Date.now() / 1000);
   if (mode === 'available') {
     return {
-      current_version: '0.4.2',
+      current_version: '0.4.3',
       platform_key: 'windows-x86_64',
       state: 'available',
       has_update: true,
@@ -540,13 +540,13 @@ function buildPreviewUpdateStatus(): UpdateStatus {
     };
   }
   return {
-    current_version: '0.4.2',
+    current_version: '0.4.3',
     platform_key: 'windows-x86_64',
     state: 'up_to_date',
     has_update: false,
-    latest_version: '0.4.2',
-    published_at: '2026-12-21',
-    release_title: 'GravityHub v0.4.2',
+    latest_version: '0.4.3',
+    published_at: '2026-12-22',
+    release_title: 'GravityHub v0.4.3',
     release_notes: PREVIEW_CHANGELOG[0].notes,
     current_notes: PREVIEW_CHANGELOG,
     download_url: null,
@@ -556,7 +556,7 @@ function buildPreviewUpdateStatus(): UpdateStatus {
     total_bytes: 0,
     progress_pct: 0,
     last_checked_at: now - 60,
-    message: '当前已是最新版本 v0.4.2',
+    message: '当前已是最新版本 v0.4.3',
     error: null,
   };
 }
@@ -1231,9 +1231,52 @@ export const api = {
     }
     return invoke<string>('save_json_export_file', { filename, content });
   },
-  async refreshQuotas(): Promise<string> {
-    if (!isTauriRuntime()) return '预览模式：已模拟刷新全部配额';
-    return invoke<string>('refresh_all_quotas');
+  async refreshQuotas(activeOnly = true): Promise<string> {
+    if (!isTauriRuntime()) {
+      return activeOnly
+        ? '预览模式：已模拟刷新活跃账号配额'
+        : '预览模式：已模拟慢速刷新全部正常账号配额';
+    }
+    return invoke<string>('refresh_all_quotas', { activeOnly });
+  },
+  async listConversationSources(): Promise<
+    Array<{ id: string; label: string; path: string; conversation_count: number }>
+  > {
+    if (!isTauriRuntime()) {
+      return [
+        { id: 'primary', label: '主账号窗口 (primary)', path: '~/.gemini/antigravity', conversation_count: 12 },
+        { id: 'acc-alex.chen@example.dev', label: 'alex.chen@example.dev (acc-alex.chen@example.dev)', path: '~/.gravityhub/slots/acc-alex.chen@example.dev', conversation_count: 5 },
+      ];
+    }
+    return invoke('list_conversation_sources');
+  },
+  async migrateConversations(
+    sourceId: string,
+    targetSlotId: string,
+    rewriteIds = true,
+  ): Promise<{
+    copied_conversations: number;
+    skipped_existing: number;
+    rewritten_uuids: number;
+    copied_aux_files: number;
+    message: string;
+  }> {
+    if (!isTauriRuntime()) {
+      return {
+        copied_conversations: 5,
+        skipped_existing: 0,
+        rewritten_uuids: rewriteIds ? 24 : 0,
+        copied_aux_files: 18,
+        message: rewriteIds
+          ? '预览模式：单向迁移完成，已模拟复制 5 条对话并重写 24 处全新 UUID'
+          : '预览模式：单向迁移完成，已模拟原样复制 5 条对话',
+      };
+    }
+    return invoke('migrate_slot_conversations', {
+      sourceId,
+      targetSlotId,
+      rewriteIds,
+    });
   },
   async recheckAccount(email: string): Promise<string> {
     if (!isTauriRuntime()) return `预览模式：已完成 ${email} 状态复核`;

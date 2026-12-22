@@ -495,7 +495,8 @@ impl Default for PeerSyncSettings {
             local_sync_code: String::new(),
             peer_addr: String::new(),
             peer_sync_code: String::new(),
-            sync_accounts: true,
+            // Default false so multi-device usage sync never rotates the same refresh_token from multiple IPs automatically.
+            sync_accounts: false,
             sync_usage: true,
             auto_sync_enabled: false,
             auto_sync_interval_mins: 15,
