@@ -21,9 +21,30 @@ import { computeModelCoverageBaseline, ModelCoverageBadge } from './ModelCoverag
 import { TierBadge } from './TierBadge';
 import { computeTotp } from './TotpVaultModal';
 
+function normalizeAndSortPools(pools: NamedQuotaPool[]): NamedQuotaPool[] {
+  const familyRank = (p: NamedQuotaPool): number => {
+    const n = p.name.toLowerCase();
+    const b = p.bucket_id.toLowerCase();
+    if (n.includes('gemini') || b.includes('gemini')) return 0;
+    if (n.includes('claude') || n.includes('3p') || b.startsWith('3p-') || b.includes('3p')) return 1;
+    if (n.includes('argon') || b.includes('argon')) return 2;
+    return 3;
+  };
+  const winRank = (w: string): number => (w === '5h' ? 0 : w === '7d' ? 1 : 2);
+  return pools
+    .map((p) => (p.name === 'Claude/GPT' ? { ...p, name: 'Claude' } : p))
+    .sort(
+      (a, b) =>
+        familyRank(a) - familyRank(b) ||
+        winRank(a.window_label) - winRank(b.window_label) ||
+        a.name.localeCompare(b.name) ||
+        a.bucket_id.localeCompare(b.bucket_id),
+    );
+}
+
 function resolveDynamicPools(q: QuotaSnapshot | null | undefined): NamedQuotaPool[] {
   if (!q) return [];
-  if (q.pools && q.pools.length > 0) return q.pools;
+  if (q.pools && q.pools.length > 0) return normalizeAndSortPools(q.pools);
   const fallback: NamedQuotaPool[] = [];
   if (q.five_hour.status !== 'unknown') {
     fallback.push({
@@ -47,7 +68,7 @@ function resolveDynamicPools(q: QuotaSnapshot | null | undefined): NamedQuotaPoo
   }
   if (q.claude.status !== 'unknown') {
     fallback.push({
-      name: 'Claude/GPT',
+      name: 'Claude',
       bucket_id: '3p',
       window_label: '7d',
       remaining_pct: q.claude.remaining_pct,
@@ -55,7 +76,7 @@ function resolveDynamicPools(q: QuotaSnapshot | null | undefined): NamedQuotaPoo
       status: q.claude.status,
     });
   }
-  return fallback;
+  return normalizeAndSortPools(fallback);
 }
 
 function quotaTone(pct: number | null | undefined): 'ok' | 'warn' | 'danger' | 'muted' {

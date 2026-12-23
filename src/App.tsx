@@ -17,6 +17,7 @@ import type {
   DashboardSnapshot,
   MigrationResult,
   NavTab,
+  QuotaRefreshProgress,
   RequestsJumpFilter,
   UpdateStatus,
 } from './types';
@@ -44,6 +45,8 @@ export function App() {
   });
   const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [quotaRefreshMode, setQuotaRefreshMode] = useState<'active' | 'all' | null>(null);
+  const [quotaRefreshProgress, setQuotaRefreshProgress] = useState<QuotaRefreshProgress | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [showGuideModal, setShowGuideModal] = useState(false);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
@@ -128,12 +131,31 @@ export function App() {
 
     let unlistenInstances: (() => void) | null = null;
     let unlistenUpdate: (() => void) | null = null;
+    let unlistenQuotaProgress: (() => void) | null = null;
     if (isTauriRuntime()) {
       listen('instances-changed', () => {
         refreshDashboard(false);
       })
         .then((fn) => {
           unlistenInstances = fn;
+        })
+        .catch(() => {});
+      listen<QuotaRefreshProgress>('quota-refresh-progress', (event) => {
+        const p = event.payload;
+        if (!p) return;
+        if (p.running) {
+          setQuotaRefreshMode(p.active_only ? 'active' : 'all');
+          setQuotaRefreshProgress(p);
+          if (p.current > 0) {
+            refreshDashboard(false);
+          }
+        } else {
+          setQuotaRefreshProgress(null);
+          refreshDashboard(false);
+        }
+      })
+        .then((fn) => {
+          unlistenQuotaProgress = fn;
         })
         .catch(() => {});
       listen<UpdateStatus>('update-status-changed', (event) => {
@@ -153,8 +175,28 @@ export function App() {
       document.removeEventListener('visibilitychange', onWindowActive);
       if (unlistenInstances) unlistenInstances();
       if (unlistenUpdate) unlistenUpdate();
+      if (unlistenQuotaProgress) unlistenQuotaProgress();
     };
   }, [refreshDashboard]);
+
+  const handleRefreshQuotas = useCallback(
+    async (activeOnly = true) => {
+      if (quotaRefreshMode !== null) return;
+      setQuotaRefreshMode(activeOnly ? 'active' : 'all');
+      setQuotaRefreshProgress(null);
+      try {
+        const msg = await api.refreshQuotas(activeOnly);
+        if (msg) showToast(msg);
+        await refreshDashboard(false);
+      } catch (err) {
+        showToast(`操作失败: ${String(err)}`);
+      } finally {
+        setQuotaRefreshMode(null);
+        setQuotaRefreshProgress(null);
+      }
+    },
+    [quotaRefreshMode, refreshDashboard, showToast],
+  );
 
   const runAction = async (key: string, fn: () => Promise<string | void>) => {
     setBusyAction(key);
@@ -269,9 +311,9 @@ export function App() {
               <WorkspacePage
                 snapshot={snapshot}
                 busyAction={busyAction}
-                onRefreshQuotas={(activeOnly = true) =>
-                  runAction('quota', () => api.refreshQuotas(activeOnly))
-                }
+                quotaRefreshMode={quotaRefreshMode}
+                quotaRefreshProgress={quotaRefreshProgress}
+                onRefreshQuotas={handleRefreshQuotas}
                 onRecheckAccount={(email) =>
                   runAction(`recheck:${email}`, () => api.recheckAccount(email))
                 }

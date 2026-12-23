@@ -36,6 +36,16 @@ pub fn current_platform_key() -> String {
 pub fn builtin_changelog() -> Vec<ReleaseChangelogEntry> {
     vec![
         ReleaseChangelogEntry {
+            version: "0.4.4".to_string(),
+            published_at: "2026-12-23".to_string(),
+            title: "Restore Official Hub User-Agent, Gemini-First Pools & Streaming Slow Refresh".to_string(),
+            notes: vec![
+                "Restored the official Antigravity 2.0 `antigravity/hub/<ver>` User-Agent required by Google CloudCode to return Gemini 5h/7d quota pools and full 30+ model coverage; paid accounts holding a degraded non-Gemini cache automatically self-heal on next refresh".to_string(),
+                "Normalized third-party quota group label from legacy `Claude/GPT` to `Claude` whenever upstream metadata no longer lists GPT models (while dynamically restoring `Claude/GPT` if GPT returns), and unified pool ordering to `Gemini (5h -> 7d) -> Claude (5h -> 7d) -> Argon -> others` across backend, workspace, running window cards, switch modal, and tray popover".to_string(),
+                "Streamed manual refreshes per account via `quota-refresh-progress` events without locking unrelated controls: each completed account flushes and renders immediately with live `Refreshing X/Y` progress on its own button".to_string(),
+            ],
+        },
+        ReleaseChangelogEntry {
             version: "0.4.3".to_string(),
             published_at: "2026-12-22".to_string(),
             title: "Ultra-Low-Frequency On-Demand Wakeup, Exact Pre-Sync Accounting & One-Way Chat Migration with UUID Rewrite".to_string(),

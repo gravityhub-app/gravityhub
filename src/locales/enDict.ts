@@ -1079,6 +1079,10 @@ export const PHRASE_EN: Array<[string, string]> = [
   ['已启用', 'Enabled'],
   ['剩余', 'Left'],
   ['已用', 'Used'],
+  // ---- v0.4.4 Official Hub UA, Gemini-First Pools & Streaming Refresh ----
+  ['逐个串行慢速刷新全部正常账号，刷好一个立即显示一个（跳过失效/待验证/5分钟内新鲜完整账号）', 'Serially refresh all healthy accounts, displaying each as soon as it finishes (skips abnormal, unverified, and fresh complete accounts within 5 min)'],
+  ['慢刷中', 'Refreshing'],
+  ['刷新中', 'Refreshing'],
   // ---- v0.4.3 On-Demand Wakeup & One-Way Conversation Migration ----
   ['自动重写全新对话 ID（等长替换 cascade_id 与 trajectory_id，不破坏二进制格式且不重复计算费用，推荐）', 'Rewrite fresh conversation IDs (equal-length cascade_id & trajectory_id replacement; preserves protobuf layout and avoids double-counting usage, recommended)'],
   ['采用只读单向复制，不修改也不删除来源目录备份，不建立任何双向软链接。迁移后如需在目标窗口看到列表，重启一次目标窗口即可。', 'Copies strictly one-way in read-only mode without modifying or deleting the source backup or creating symlinks. Restart the target window once to see the migrated list.'],

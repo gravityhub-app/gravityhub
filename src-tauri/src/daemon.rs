@@ -636,7 +636,7 @@ pub fn evaluate_quota_exhaustion(
                     pct: 0.0,
                     threshold,
                     family: Some("3p"),
-                    detail: "Claude/GPT 7d 配额池已锁定 (0.0%)".to_string(),
+                    detail: "Claude 7d 配额池已锁定 (0.0%)".to_string(),
                 };
             }
             match p3_5h {
@@ -644,10 +644,10 @@ pub fn evaluate_quota_exhaustion(
                     pct,
                     threshold,
                     family: Some("3p"),
-                    detail: format!("Claude/GPT 5h 池 {:.1}% <= 阈值 {:.1}%", pct, threshold),
+                    detail: format!("Claude 5h 池 {:.1}% <= 阈值 {:.1}%", pct, threshold),
                 },
                 Some(pct) => QuotaEval::Healthy { pct, threshold },
-                None => QuotaEval::Indeterminate("Claude/GPT 5h 池缺少已验证读数".to_string()),
+                None => QuotaEval::Indeterminate("Claude 5h 池缺少已验证读数".to_string()),
             }
         }
         Some("gemini") => {
@@ -1593,9 +1593,22 @@ pub async fn run_silent_tos_and_quota_check(state: Arc<SharedState>) {
     run_hot_quota_check(state).await;
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct QuotaRefreshProgress {
+    pub running: bool,
+    pub active_only: bool,
+    pub current: usize,
+    pub total: usize,
+    pub ok_cnt: usize,
+    pub err_cnt: usize,
+    pub skipped_cnt: usize,
+    pub last_email: Option<String>,
+}
+
 /// Conservative manual batch quota refresh: strictly serial (concurrency = 1),
-/// staggered random jitter (1.5-3.0s), hot-first ordering, skips accounts refreshed within 5 minutes,
-/// and incremental vault flush so running accounts appear immediately.
+/// staggered random jitter (1.5-3.0s), hot-first ordering, skips accounts refreshed within 5 minutes
+/// (unless a paid account is missing Gemini pools from an older degraded cache),
+/// and streams vault flush + `quota-refresh-progress` events so each account appears immediately.
 /// When `active_only` is true, refreshes ONLY healthy accounts bound to running windows or the active `agy` CLI
 /// (zero outbound requests to idle standby accounts or abnormal/invalid accounts).
 pub async fn refresh_all_quotas_fast(
@@ -1653,16 +1666,28 @@ pub async fn refresh_all_quotas_fast(
             skipped_cnt += 1;
             continue;
         }
-        if acc
+        let needs_gemini_heal = acc
             .quota
             .as_ref()
-            .map(|q| q.model_count > 0 && now - q.updated_at < 300)
-            .unwrap_or(false)
+            .map(|q| {
+                !crate::models::is_free_plan_tier(&q.plan_tier)
+                    && !q.pools.is_empty()
+                    && !q.pools.iter().any(|p| {
+                        p.bucket_id.to_lowercase().contains("gemini")
+                            || p.name.to_lowercase().contains("gemini")
+                    })
+            })
+            .unwrap_or(false);
+        if !needs_gemini_heal
+            && acc
+                .quota
+                .as_ref()
+                .map(|q| q.model_count > 0 && now - q.updated_at < 300)
+                .unwrap_or(false)
         {
             skipped_cnt += 1;
             continue;
         }
-        let is_hot = hot_set.contains(&key);
         targets.push((is_hot, acc));
     }
     // Refresh hot/active accounts first so the UI reflects them immediately.
@@ -1672,13 +1697,44 @@ pub async fn refresh_all_quotas_fast(
         return (0, 0, skipped_cnt);
     }
 
+    let total = targets.len();
+    crate::runtime::emit_event(
+        &state,
+        "quota-refresh-progress",
+        QuotaRefreshProgress {
+            running: true,
+            active_only,
+            current: 0,
+            total,
+            ok_cnt: 0,
+            err_cnt: 0,
+            skipped_cnt,
+            last_email: None,
+        },
+    );
+
     let mut ok_cnt = 0usize;
     let mut err_cnt = 0usize;
     for (idx, (_is_hot, mut acc)) in targets.into_iter().enumerate() {
         if idx > 0 {
             stagger_delay_ms(1500, 3000).await;
         }
+        let email_for_event = acc.email.clone();
         let Some(_flight) = try_acquire_account_quota_flight(&state, &acc.email) else {
+            crate::runtime::emit_event(
+                &state,
+                "quota-refresh-progress",
+                QuotaRefreshProgress {
+                    running: true,
+                    active_only,
+                    current: idx + 1,
+                    total,
+                    ok_cnt,
+                    err_cnt,
+                    skipped_cnt,
+                    last_email: Some(email_for_event),
+                },
+            );
             continue;
         };
         let prev_status = acc.tos_status.clone();
@@ -1721,11 +1777,39 @@ pub async fn refresh_all_quotas_fast(
             drop(guard);
             crate::runtime::emit_event(&state, "instances-changed", ());
         }
+        crate::runtime::emit_event(
+            &state,
+            "quota-refresh-progress",
+            QuotaRefreshProgress {
+                running: true,
+                active_only,
+                current: idx + 1,
+                total,
+                ok_cnt,
+                err_cnt,
+                skipped_cnt,
+                last_email: Some(email_for_event),
+            },
+        );
     }
 
     state
         .last_full_quota_refresh_at
         .store(Utc::now().timestamp(), Ordering::Relaxed);
+    crate::runtime::emit_event(
+        &state,
+        "quota-refresh-progress",
+        QuotaRefreshProgress {
+            running: false,
+            active_only,
+            current: total,
+            total,
+            ok_cnt,
+            err_cnt,
+            skipped_cnt,
+            last_email: None,
+        },
+    );
     (ok_cnt, err_cnt, skipped_cnt)
 }
 
@@ -3338,7 +3422,7 @@ mod tests {
                     status: "low".to_string(),
                 },
                 NamedQuotaPool {
-                    name: "Claude/GPT".to_string(),
+                    name: "Claude".to_string(),
                     bucket_id: "3p-5h".to_string(),
                     window_label: "5h".to_string(),
                     remaining_pct: 100.0,
@@ -3374,7 +3458,7 @@ mod tests {
                     status: "ok".to_string(),
                 },
                 NamedQuotaPool {
-                    name: "Claude/GPT".to_string(),
+                    name: "Claude".to_string(),
                     bucket_id: "3p-5h".to_string(),
                     window_label: "5h".to_string(),
                     remaining_pct: 0.0,

@@ -10,7 +10,7 @@ pub fn get_cloudcode_user_agent() -> &'static str {
     static UA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     UA.get_or_init(|| {
         let ver = crate::paths::detect_antigravity_version()
-            .unwrap_or_else(|| "2.37.0".to_string());
+            .unwrap_or_else(|| "2.43.0".to_string());
         let (os_type, arch) = if cfg!(target_os = "windows") {
             ("windows", "amd64")
         } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
@@ -20,7 +20,9 @@ pub fn get_cloudcode_user_agent() -> &'static str {
         } else {
             ("linux", "amd64")
         };
-        format!("antigravity/{ver} (aidev_client; os_type={os_type}; arch={arch})")
+        // `antigravity/hub/<ver>` is Google's native desktop client identifier required for
+        // `retrieveUserQuotaSummary` / `fetchAvailableModels` to return Gemini pools & models.
+        format!("antigravity/hub/{ver} (aidev_client; os_type={os_type}; arch={arch})")
     })
 }
 
@@ -1027,13 +1029,17 @@ fn pct_status(rem: f64) -> String {
     }
 }
 
-fn compact_group_display_name(raw: &str) -> String {
+fn compact_group_display_name(raw: &str, desc: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return "Quota".to_string();
     }
     let lower = trimmed.to_lowercase();
+    let desc_lower = desc.to_lowercase();
     if lower.contains("claude") && lower.contains("gpt") {
+        if !desc_lower.is_empty() && !desc_lower.contains("gpt") && !desc_lower.contains("openai") {
+            return "Claude".to_string();
+        }
         return "Claude/GPT".to_string();
     }
     let mut cleaned = trimmed.to_string();
@@ -1047,6 +1053,35 @@ fn compact_group_display_name(raw: &str) -> String {
     } else {
         cleaned
     }
+}
+
+fn pool_family_rank(name: &str, bucket_id: &str) -> u8 {
+    let n = name.to_lowercase();
+    let b = bucket_id.to_lowercase();
+    if n.contains("gemini") || b.starts_with("gemini-") || b.contains("gemini") {
+        0
+    } else if n.contains("claude") || n.contains("3p") || b.starts_with("3p-") || b.contains("3p") {
+        1
+    } else if n.contains("argon") || b.contains("argon") {
+        2
+    } else {
+        3
+    }
+}
+
+fn sort_quota_pools(pools: &mut [NamedQuotaPool]) {
+    let win_rank = |w: &str| match w {
+        "5h" => 0u8,
+        "7d" => 1u8,
+        _ => 2u8,
+    };
+    pools.sort_by(|a, b| {
+        pool_family_rank(&a.name, &a.bucket_id)
+            .cmp(&pool_family_rank(&b.name, &b.bucket_id))
+            .then_with(|| win_rank(&a.window_label).cmp(&win_rank(&b.window_label)))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.bucket_id.cmp(&b.bucket_id))
+    });
 }
 
 pub(crate) fn classify_subscription_tier(tier_id: &str, tier_name: &str) -> String {
@@ -1257,6 +1292,21 @@ async fn fetch_account_quota_from_base(
         .quota
         .as_ref()
         .map(|q| !q.model_families.is_empty())
+        .unwrap_or(false);
+    let prev_had_non_empty_pools = acc
+        .quota
+        .as_ref()
+        .map(|q| !q.pools.is_empty())
+        .unwrap_or(false);
+    let prev_had_gemini_pool = acc
+        .quota
+        .as_ref()
+        .map(|q| {
+            q.pools.iter().any(|p| {
+                p.bucket_id.to_lowercase().contains("gemini")
+                    || p.name.to_lowercase().contains("gemini")
+            })
+        })
         .unwrap_or(false);
 
     let mut plan_tier = acc
@@ -1492,16 +1542,49 @@ async fn fetch_account_quota_from_base(
         }
     }
 
-    // Step 3 (serial): fetchAvailableModels only when forced, degraded to free-tier, or real metadata TTL > 6h old.
-    let need_coverage = should_fetch_model_coverage(
-        force_full_metadata,
-        degraded_from_403,
-        summary_val.is_some(),
-        prev_model_count,
-        prev_has_families,
-        last_cov_ts,
-        now,
-    );
+    let summary_has_gemini = summary_val
+        .as_ref()
+        .and_then(|val| val.get("groups"))
+        .and_then(|g| g.as_array())
+        .map(|groups| {
+            groups.iter().any(|group| {
+                let g_name = group
+                    .get("displayName")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                let has_gemini_bucket = group
+                    .get("buckets")
+                    .and_then(|b| b.as_array())
+                    .map(|bs| {
+                        bs.iter().any(|b| {
+                            b.get("bucketId")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("")
+                                .to_lowercase()
+                                .contains("gemini")
+                        })
+                    })
+                    .unwrap_or(false);
+                g_name.contains("gemini") || has_gemini_bucket
+            })
+        })
+        .unwrap_or(false);
+    let heal_degraded_cache =
+        summary_has_gemini && prev_had_non_empty_pools && !prev_had_gemini_pool;
+
+    // Step 3 (serial): fetchAvailableModels when forced, degraded to free-tier,
+    // recovering from a previously degraded non-Gemini cache, or real metadata TTL > 6h old.
+    let need_coverage = heal_degraded_cache
+        || should_fetch_model_coverage(
+            force_full_metadata,
+            degraded_from_403,
+            summary_val.is_some(),
+            prev_model_count,
+            prev_has_families,
+            last_cov_ts,
+            now,
+        );
     let coverage: ModelCoverageResult = if need_coverage {
         if made_cloud_call {
             mild_serial_step_pause().await;
@@ -1589,7 +1672,7 @@ async fn fetch_account_quota_from_base(
                     None => (0.0, "unknown".to_string()),
                 };
 
-                let short_group = compact_group_display_name(&g_display);
+                let short_group = compact_group_display_name(&g_display, &g_desc);
                 let win_label = if win == "5h" || bid.contains("5h") {
                     "5h".to_string()
                 } else if win == "weekly" || bid.contains("weekly") || bid.contains("7d") {
@@ -1658,18 +1741,8 @@ async fn fetch_account_quota_from_base(
         }
     }
 
-    // Sort pools deterministically: within the same group put shorter window (5h) before weekly (7d)
-    dynamic_pools.sort_by(|a, b| {
-        let win_rank = |w: &str| match w {
-            "5h" => 0,
-            "7d" => 1,
-            _ => 2,
-        };
-        a.name
-            .cmp(&b.name)
-            .then_with(|| win_rank(&a.window_label).cmp(&win_rank(&b.window_label)))
-            .then_with(|| a.bucket_id.cmp(&b.bucket_id))
-    });
+    // Sort pools deterministically: Gemini first, then Claude/3P, Argon, others; within each family 5h before 7d.
+    sort_quota_pools(&mut dynamic_pools);
 
     // If `five_hour` / `seven_day` weren't populated under a `gemini-` prefix, fall back dynamically to
     // the first verified 5h / 7d pool so overall overview metrics work regardless of future bucket renames.
@@ -1851,6 +1924,7 @@ fn parse_model_coverage_from_root(root: &Value) -> ModelCoverageResult {
     let mut recommended_count = 0usize;
     let mut gemini_min: Option<(f64, Option<String>)> = None;
     let mut claude_min: Option<(f64, Option<String>)> = None;
+    let mut has_gpt_quota_model = false;
 
     for (id, meta) in models_obj {
         if meta.get("isInternal").and_then(|b| b.as_bool()) == Some(true)
@@ -1892,6 +1966,9 @@ fn parse_model_coverage_from_root(root: &Value) -> ModelCoverageResult {
                     .and_then(|x| x.as_str())
                     .map(|s| s.to_string());
                 if low.contains("claude") || low.contains("gpt") {
+                    if low.contains("gpt") {
+                        has_gpt_quota_model = true;
+                    }
                     match &claude_min {
                         None => claude_min = Some((pct, reset)),
                         Some((cur, _)) if pct < *cur => claude_min = Some((pct, reset)),
@@ -1925,9 +2002,14 @@ fn parse_model_coverage_from_root(root: &Value) -> ModelCoverageResult {
     }
 
     let mut fallback_pools = Vec::new();
+    let third_party_name = if has_gpt_quota_model {
+        "Claude/GPT"
+    } else {
+        "Claude"
+    };
     let fallback_claude = claude_min.map(|(rem, reset)| {
         fallback_pools.push(NamedQuotaPool {
-            name: "Claude/GPT".to_string(),
+            name: third_party_name.to_string(),
             bucket_id: "free-3p-weekly".to_string(),
             window_label: "7d".to_string(),
             remaining_pct: rem,
@@ -1955,7 +2037,7 @@ fn parse_model_coverage_from_root(root: &Value) -> ModelCoverageResult {
             status: pct_status(rem),
         }
     });
-    fallback_pools.sort_by(|a, b| a.name.cmp(&b.name));
+    sort_quota_pools(&mut fallback_pools);
 
     ModelCoverageResult {
         model_count: visible.len(),
@@ -2963,11 +3045,70 @@ mod tests {
     }
 
     #[test]
-    fn test_cloudcode_user_agent_matches_official_format_without_hub_tag() {
+    fn test_cloudcode_user_agent_matches_official_hub_format() {
         let ua = get_cloudcode_user_agent();
-        assert!(ua.starts_with("antigravity/"), "unexpected UA: {ua}");
-        assert!(!ua.contains("/hub/"), "UA must not leak third-party hub tag: {ua}");
+        assert!(ua.starts_with("antigravity/hub/"), "unexpected UA: {ua}");
         assert!(ua.contains("aidev_client; os_type="), "unexpected UA: {ua}");
+    }
+
+    #[test]
+    fn test_compact_group_display_name_and_gemini_first_sorting() {
+        assert_eq!(
+            compact_group_display_name(
+                "Claude and GPT models",
+                "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5"
+            ),
+            "Claude"
+        );
+        assert_eq!(
+            compact_group_display_name(
+                "Claude and GPT models",
+                "Models within this group: Claude Opus 5.5, GPT-5"
+            ),
+            "Claude/GPT"
+        );
+        assert_eq!(compact_group_display_name("Gemini Models", ""), "Gemini");
+
+        let mut pools = vec![
+            NamedQuotaPool {
+                name: "Claude".to_string(),
+                bucket_id: "3p-weekly".to_string(),
+                window_label: "7d".to_string(),
+                remaining_pct: 96.0,
+                reset_time: None,
+                status: "ok".to_string(),
+            },
+            NamedQuotaPool {
+                name: "Claude".to_string(),
+                bucket_id: "3p-5h".to_string(),
+                window_label: "5h".to_string(),
+                remaining_pct: 93.0,
+                reset_time: None,
+                status: "ok".to_string(),
+            },
+            NamedQuotaPool {
+                name: "Gemini".to_string(),
+                bucket_id: "gemini-weekly".to_string(),
+                window_label: "7d".to_string(),
+                remaining_pct: 75.0,
+                reset_time: None,
+                status: "ok".to_string(),
+            },
+            NamedQuotaPool {
+                name: "Gemini".to_string(),
+                bucket_id: "gemini-5h".to_string(),
+                window_label: "5h".to_string(),
+                remaining_pct: 100.0,
+                reset_time: None,
+                status: "ok".to_string(),
+            },
+        ];
+        sort_quota_pools(&mut pools);
+        let keys: Vec<String> = pools
+            .iter()
+            .map(|p| format!("{} {}", p.name, p.window_label))
+            .collect();
+        assert_eq!(keys, vec!["Gemini 5h", "Gemini 7d", "Claude 5h", "Claude 7d"]);
     }
 
     #[tokio::test]

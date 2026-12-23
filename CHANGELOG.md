@@ -2,6 +2,13 @@
 
 All notable changes to GravityHub will be documented in this file.
 
+## [0.4.4] - 2026-12-23
+
+### Fixed & Improved
+- **Restored Official Hub User-Agent & Gemini Pool Coverage**: Restored the native `antigravity/hub/<ver>` desktop client identifier required by Google CloudCode so `retrieveUserQuotaSummary` and `fetchAvailableModels` return Gemini 5h/7d pools and the full 30+ model list again. Paid accounts with a previously degraded non-Gemini cache automatically refresh model coverage and bypass the 5-minute manual-refresh skip once to self-heal.
+- **Dynamic Group Naming & Gemini-First Ordering**: Renamed third-party pool display from `Claude/GPT` to `Claude` dynamically when upstream metadata omits GPT models (automatically restoring `Claude/GPT` if GPT returns). Unified pool ordering to `Gemini (5h -> 7d) -> Claude (5h -> 7d) -> Argon -> others` across backend, main window cards, switch modal, and tray popover (showing up to 4 pools instead of truncating to 2).
+- **Streaming Per-Account Slow Refresh**: Added `quota-refresh-progress` events and decoupled refresh buttons from the global `busyAction` lock so each completed account flushes and appears immediately with live `X/Y` button progress.
+
 ## [0.4.3] - 2026-12-22
 
 ### Added & Hardened

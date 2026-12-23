@@ -700,6 +700,17 @@ export interface FamilyBoardResponse {
   };
 }
 
+export interface QuotaRefreshProgress {
+  running: boolean;
+  active_only: boolean;
+  current: number;
+  total: number;
+  ok_cnt: number;
+  err_cnt: number;
+  skipped_cnt: number;
+  last_email: string | null;
+}
+
 export type NavTab =
   | 'workspace'
 | 'family'

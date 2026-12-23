@@ -36,11 +36,21 @@ import { AddAccountModal } from '../components/AddAccountModal';
 import { computeModelCoverageBaseline, ModelCoverageBadge } from '../components/ModelCoverageBadge';
 import { isFreeTier, TierBadge } from '../components/TierBadge';
 import { TotpVaultModal } from '../components/TotpVaultModal';
-import type { Account2FA, AccountView, AppSettings, DashboardSnapshot, NamedQuotaPool, SwitchEvent } from '../types';
+import type {
+  Account2FA,
+  AccountView,
+  AppSettings,
+  DashboardSnapshot,
+  NamedQuotaPool,
+  QuotaRefreshProgress,
+  SwitchEvent,
+} from '../types';
 
 interface WorkspacePageProps {
   snapshot: DashboardSnapshot;
   busyAction: string | null;
+  quotaRefreshMode: 'active' | 'all' | null;
+  quotaRefreshProgress: QuotaRefreshProgress | null;
   onRefreshQuotas: (activeOnly?: boolean) => void;
   onRecheckAccount: (email: string) => void;
   onOAuthLogin: () => void;
@@ -153,6 +163,8 @@ function formatResetCountdown(
 export function WorkspacePage({
   snapshot,
   busyAction,
+  quotaRefreshMode,
+  quotaRefreshProgress,
   onRefreshQuotas,
   onRecheckAccount,
   onOAuthLogin,
@@ -949,7 +961,7 @@ export function WorkspacePage({
               <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 11.5, flexWrap: 'wrap' }}>
                 {(() => {
                   const acc = inst.email ? accountByEmail.get(inst.email.toLowerCase()) : undefined;
-                  const pools = acc ? resolveAccountPools(acc).slice(0, 2) : [];
+                  const pools = acc ? resolveAccountPools(acc).slice(0, 4) : [];
                   if (pools.length > 0) {
                     return pools.map((p) => (
                       <span key={`${p.bucket_id}-${p.window_label}`} style={{ color: 'var(--text-muted)' }}>
@@ -1235,21 +1247,34 @@ export function WorkspacePage({
             <button
               type="button"
               className="btn btn-sm"
-              disabled={busyAction !== null}
+              disabled={quotaRefreshMode !== null}
               onClick={() => onRefreshQuotas(true)}
               title="仅刷新当前运行中窗口及 CLI 绑定的正常活跃号（不扫闲置备用号与失效号）"
             >
-              <RefreshCw size={13} />
-              <span>{busyAction === 'quota' ? '刷新中...' : '刷新活跃号'}</span>
+              <RefreshCw size={13} className={quotaRefreshMode === 'active' ? 'spin' : undefined} />
+              <span>
+                {quotaRefreshMode === 'active'
+                  ? quotaRefreshProgress && quotaRefreshProgress.total > 0
+                    ? `刷新中 ${quotaRefreshProgress.current}/${quotaRefreshProgress.total}`
+                    : '刷新中...'
+                  : '刷新活跃号'}
+              </span>
             </button>
             <button
               type="button"
               className="btn btn-sm"
-              disabled={busyAction !== null}
+              disabled={quotaRefreshMode !== null}
               onClick={() => onRefreshQuotas(false)}
-              title="串行慢速刷新全部正常账号（严格跳过失效/待验证/5分钟内刚刷过的账号）"
+              title="逐个串行慢速刷新全部正常账号，刷好一个立即显示一个（跳过失效/待验证/5分钟内新鲜完整账号）"
             >
-              <span>全池慢刷</span>
+              {quotaRefreshMode === 'all' && <RefreshCw size={13} className="spin" />}
+              <span>
+                {quotaRefreshMode === 'all'
+                  ? quotaRefreshProgress && quotaRefreshProgress.total > 0
+                    ? `慢刷中 ${quotaRefreshProgress.current}/${quotaRefreshProgress.total}`
+                    : '慢刷中...'
+                  : '全池慢刷'}
+              </span>
             </button>
           </div>
         </div>
@@ -1916,7 +1941,7 @@ export function WorkspacePage({
                     </div>
                     <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
                       {(() => {
-                        const pools = resolveAccountPools(a).slice(0, 3);
+                        const pools = resolveAccountPools(a).slice(0, 4);
                         if (pools.length === 0) return '配额待刷新';
                         return pools
                           .map((p) => `${p.name} ${p.window_label} ${Math.round(p.remaining_pct)}%`)
@@ -2437,11 +2462,32 @@ export function WorkspacePage({
   );
 }
 
+function normalizeAndSortPools(pools: NamedQuotaPool[]): NamedQuotaPool[] {
+  const familyRank = (p: NamedQuotaPool): number => {
+    const n = p.name.toLowerCase();
+    const b = p.bucket_id.toLowerCase();
+    if (n.includes('gemini') || b.includes('gemini')) return 0;
+    if (n.includes('claude') || n.includes('3p') || b.startsWith('3p-') || b.includes('3p')) return 1;
+    if (n.includes('argon') || b.includes('argon')) return 2;
+    return 3;
+  };
+  const winRank = (w: string): number => (w === '5h' ? 0 : w === '7d' ? 1 : 2);
+  return pools
+    .map((p) => (p.name === 'Claude/GPT' ? { ...p, name: 'Claude' } : p))
+    .sort(
+      (a, b) =>
+        familyRank(a) - familyRank(b) ||
+        winRank(a.window_label) - winRank(b.window_label) ||
+        a.name.localeCompare(b.name) ||
+        a.bucket_id.localeCompare(b.bucket_id),
+    );
+}
+
 function resolveAccountPools(acc: AccountView): NamedQuotaPool[] {
   const q = acc.quota;
   if (!q) return [];
-  if (q.pools && q.pools.length > 0) return q.pools;
-  return [
+  if (q.pools && q.pools.length > 0) return normalizeAndSortPools(q.pools);
+  return normalizeAndSortPools([
     ...(q.five_hour.status !== 'unknown'
       ? [{ name: 'Gemini', bucket_id: 'gemini-5h', window_label: '5h', remaining_pct: q.five_hour.remaining_pct, reset_time: q.five_hour.reset_time, status: q.five_hour.status }]
       : []),
@@ -2449,9 +2495,9 @@ function resolveAccountPools(acc: AccountView): NamedQuotaPool[] {
       ? [{ name: 'Gemini', bucket_id: 'gemini-weekly', window_label: '7d', remaining_pct: q.seven_day.remaining_pct, reset_time: q.seven_day.reset_time, status: q.seven_day.status }]
       : []),
     ...(q.claude.status !== 'unknown'
-      ? [{ name: 'Claude/GPT', bucket_id: '3p', window_label: '5h/7d', remaining_pct: q.claude.remaining_pct, reset_time: q.claude.reset_time, status: q.claude.status }]
+      ? [{ name: 'Claude', bucket_id: '3p', window_label: '5h/7d', remaining_pct: q.claude.remaining_pct, reset_time: q.claude.reset_time, status: q.claude.status }]
       : []),
-  ];
+  ]);
 }
 
 function DynamicPoolPill({
