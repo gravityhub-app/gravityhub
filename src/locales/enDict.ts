@@ -187,6 +187,11 @@ export const EXACT_EN: Record<string, string> = {
   '配置并加密保存 2FA 密钥': 'Configure & encrypt 2FA secret',
   '查看实时 2FA 验证码与备份码': 'View live 2FA codes & backup codes',
   '查看、复制或下载此账号 JSON': 'View, copy, or download this account JSON',
+  '关闭官方主窗（需二次确认）': 'Close Official Primary Window (confirmation required)',
+  '关闭官方主窗': 'Close Official Primary Window',
+  '确认关闭官方主账号窗口': 'Confirm Closing Primary Window',
+  '确认关闭主窗': 'Confirm Close Primary',
+  '已关闭主账号窗口': 'Closed Primary Window',
 
   // ---- AccountProxyModal ----
   '账号独立网络代理（可选）': 'Per-Account Network Proxy (Optional)',

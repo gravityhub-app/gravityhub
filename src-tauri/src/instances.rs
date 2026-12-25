@@ -31,23 +31,13 @@ fn build_ls_client() -> Client {
         .unwrap_or_else(|_| Client::new())
 }
 
-/// Merge Antigravity 2.x standalone hub language_server instances discovered from
-/// `~/.gemini/antigravity/daemon/hub_*.json` (primary) and
-/// `~/.antigravity_instances/slot-N/home/.gemini/antigravity/daemon/hub_*.json` (slots).
-fn merge_hub_daemon_files(res: &mut Vec<LanguageServerProc>, live_pids: &HashSet<u32>) {
-    if live_pids.is_empty() {
-        return;
-    }
-    let mut seen_pids: HashSet<u32> = res.iter().map(|p| p.pid).collect();
+/// Collect `daemon/` directories for primary + all isolated sub-slots (`slot-*` and `acc-*`).
+fn collect_hub_daemon_dirs(real_home: &Path, inst_root: &Path) -> Vec<(String, PathBuf)> {
     let mut dirs: Vec<(String, PathBuf)> = vec![(
         "primary".to_string(),
-        paths::real_home_dir()
-            .join(".gemini")
-            .join("antigravity")
-            .join("daemon"),
+        real_home.join(".gemini").join("antigravity").join("daemon"),
     )];
-    let inst_root = paths::instances_root_dir();
-    if let Ok(entries) = std::fs::read_dir(&inst_root) {
+    if let Ok(entries) = std::fs::read_dir(inst_root) {
         for entry in entries.flatten() {
             let p = entry.path();
             if !p.is_dir() {
@@ -55,7 +45,7 @@ fn merge_hub_daemon_files(res: &mut Vec<LanguageServerProc>, live_pids: &HashSet
             }
             if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
                 let lower = name.to_lowercase();
-                if lower.starts_with("slot-") {
+                if lower.starts_with("slot-") || lower.starts_with("acc-") {
                     dirs.push((
                         lower,
                         p.join("home")
@@ -67,6 +57,18 @@ fn merge_hub_daemon_files(res: &mut Vec<LanguageServerProc>, live_pids: &HashSet
             }
         }
     }
+    dirs
+}
+
+/// Merge Antigravity 2.x standalone hub language_server instances discovered from
+/// `~/.gemini/antigravity/daemon/hub_*.json` (primary) and
+/// `~/.antigravity_instances/{slot-N,acc-*}/home/.gemini/antigravity/daemon/hub_*.json` (slots).
+fn merge_hub_daemon_files(res: &mut Vec<LanguageServerProc>, live_pids: &HashSet<u32>) {
+    if live_pids.is_empty() {
+        return;
+    }
+    let mut seen_pids: HashSet<u32> = res.iter().map(|p| p.pid).collect();
+    let dirs = collect_hub_daemon_dirs(&paths::real_home_dir(), &paths::instances_root_dir());
 
     for (slot_id, dir) in dirs {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -1637,6 +1639,18 @@ pub(crate) fn apply_account_proxy_to_command(cmd: &mut Command, proxy_url: Optio
     }
 }
 
+const FORCE_FILE_TOKEN_ENV_KEY: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
+const FORCE_FILE_TOKEN_ENV_VAL: &str = "1";
+
+/// Force Antigravity 2.40+ language_server to bypass OS keyring / macOS Keychain across all platforms
+/// (macOS `sshDetector` checks `probeDarwinKeychainUnlocked()` and ignores `SSH_CONNECTION` on unlocked
+/// desktop sessions, whereas `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` unconditionally forces file storage).
+/// `SSH_CONNECTION` is retained for backwards compatibility with older Antigravity builds.
+fn apply_isolated_file_token_env(cmd: &mut Command) {
+    cmd.env("SSH_CONNECTION", "127.0.0.1 1 127.0.0.1 22")
+        .env(FORCE_FILE_TOKEN_ENV_KEY, FORCE_FILE_TOKEN_ENV_VAL);
+}
+
 #[cfg(target_os = "windows")]
 fn restart_slot_antigravity_app(
     slot_id: &str,
@@ -1694,12 +1708,12 @@ fn restart_slot_antigravity_app(
     cmd.arg(format!("--user-data-dir={}", slot_user_data.to_string_lossy()))
         .arg("--remote-debugging-address=127.0.0.1")
         .arg(format!("--remote-debugging-port={cdp_port}"))
-        .env("SSH_CONNECTION", "127.0.0.1 1 127.0.0.1 22")
         .env("USERPROFILE", &slot_home)
         .env("HOME", &slot_home)
         .env("APPDATA", appdata)
         .env("LOCALAPPDATA", localappdata)
         .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    apply_isolated_file_token_env(&mut cmd);
     apply_account_proxy_to_command(&mut cmd, proxy_url);
     cmd.spawn()
         .map_err(|e| format!("重新启动副窗 {slot_id} 失败: {e}"))?;
@@ -1768,8 +1782,8 @@ fn restart_slot_antigravity_app(
     cmd.arg(format!("--user-data-dir={}", slot_user_data.to_string_lossy()))
         .arg("--remote-debugging-address=127.0.0.1")
         .arg(format!("--remote-debugging-port={cdp_port}"))
-        .env("SSH_CONNECTION", "127.0.0.1 1 127.0.0.1 22")
         .env("HOME", &slot_home);
+    apply_isolated_file_token_env(&mut cmd);
     apply_account_proxy_to_command(&mut cmd, proxy_url);
     cmd.spawn()
         .map_err(|e| format!("重新启动副窗 {slot_id} 失败: {e}"))?;
@@ -2506,6 +2520,10 @@ pub(crate) fn prepare_cli_slot_in(
     let mut env: HashMap<String, String> = HashMap::new();
     env.insert("HOME".to_string(), slot_home_str.clone());
     env.insert("SSH_CONNECTION".to_string(), ssh_conn.clone());
+    env.insert(
+        FORCE_FILE_TOKEN_ENV_KEY.to_string(),
+        FORCE_FILE_TOKEN_ENV_VAL.to_string(),
+    );
     #[cfg(target_os = "windows")]
     {
         let appdata = std::env::var("APPDATA").unwrap_or_else(|_| {
@@ -2539,6 +2557,10 @@ pub(crate) fn prepare_cli_slot_in(
         format!("$env:USERPROFILE={}", ps_single_quote(&slot_home_str)),
         format!("$env:HOME={}", ps_single_quote(&slot_home_str)),
         format!("$env:SSH_CONNECTION={}", ps_single_quote(&ssh_conn)),
+        format!(
+            "$env:{FORCE_FILE_TOKEN_ENV_KEY}={}",
+            ps_single_quote(FORCE_FILE_TOKEN_ENV_VAL)
+        ),
     ];
     if is_direct_proxy {
         ps_parts.push("$env:HTTPS_PROXY=''; $env:HTTP_PROXY=''; $env:ALL_PROXY=''; $env:NO_PROXY='*'".to_string());
@@ -2563,6 +2585,10 @@ pub(crate) fn prepare_cli_slot_in(
     let mut sh_env = vec![
         format!("HOME={}", sh_single_quote(&slot_home_str)),
         format!("SSH_CONNECTION={}", sh_single_quote(&ssh_conn)),
+        format!(
+            "{FORCE_FILE_TOKEN_ENV_KEY}={}",
+            sh_single_quote(FORCE_FILE_TOKEN_ENV_VAL)
+        ),
     ];
     if is_direct_proxy {
         sh_env.push("HTTPS_PROXY='' HTTP_PROXY='' ALL_PROXY='' NO_PROXY='*'".to_string());
@@ -2879,8 +2905,8 @@ pub fn open_same_account_window(
     let (slot_home, slot_user_data) = prepare_slot_home(&target_slot)?;
     let mut cmd = Command::new(&exe);
     cmd.arg(format!("--user-data-dir={}", slot_user_data.to_string_lossy()))
-        .arg("--new-window")
-        .env("SSH_CONNECTION", "127.0.0.1 1 127.0.0.1 22");
+        .arg("--new-window");
+    apply_isolated_file_token_env(&mut cmd);
     #[cfg(target_os = "windows")]
     {
         const DETACHED_PROCESS: u32 = 0x00000008;
@@ -2972,8 +2998,8 @@ pub async fn launch_new_slot(
     let mut cmd = Command::new(&exe);
     cmd.arg(format!("--user-data-dir={}", slot_user_data.to_string_lossy()))
         .arg("--remote-debugging-address=127.0.0.1")
-        .arg(format!("--remote-debugging-port={cdp_port}"))
-        .env("SSH_CONNECTION", "127.0.0.1 1 127.0.0.1 22");
+        .arg(format!("--remote-debugging-port={cdp_port}"));
+    apply_isolated_file_token_env(&mut cmd);
 
     #[cfg(target_os = "windows")]
     {
@@ -3054,10 +3080,10 @@ pub fn focus_window_by_pid(_pid: u32) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 pub fn close_slot_window(slot_id: &str, pid: u32) -> Result<(), String> {
-    if slot_id == "primary" {
-        return Err("为防止误操作，不支持直接关闭官方主窗".to_string());
-    }
     let slot_key = slot_id.trim().to_lowercase();
+    if slot_key.is_empty() {
+        return Err("缺少目标窗口标识".to_string());
+    }
     let mut ls_pids: Vec<u32> = discover_language_servers()
         .into_iter()
         .filter(|l| l.slot_id == slot_key)
@@ -3076,7 +3102,7 @@ pub fn close_slot_window(slot_id: &str, pid: u32) -> Result<(), String> {
             .creation_flags(CREATE_NO_WINDOW)
             .output();
     }
-    // 短轮询等待副窗主进程退出（最多 2.2s），确保紧接着的实例刷新不再读到滞留进程
+    // 短轮询等待目标窗口主进程退出（最多 2.2s），确保紧接着的实例刷新不再读到滞留进程
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2200);
     while std::time::Instant::now() < deadline {
         if !discover_antigravity_windows().contains_key(&slot_key) {
@@ -3089,10 +3115,10 @@ pub fn close_slot_window(slot_id: &str, pid: u32) -> Result<(), String> {
 
 #[cfg(not(target_os = "windows"))]
 pub fn close_slot_window(slot_id: &str, pid: u32) -> Result<(), String> {
-    if slot_id == "primary" {
-        return Err("为防止误操作，不支持直接关闭官方主窗".to_string());
-    }
     let slot_key = slot_id.trim().to_lowercase();
+    if slot_key.is_empty() {
+        return Err("缺少目标窗口标识".to_string());
+    }
     let mut target_pids: Vec<u32> = Vec::new();
     if pid > 0 {
         target_pids.push(pid);
@@ -4043,14 +4069,42 @@ mod tests {
         assert_eq!(prep.env.get("HOME").map(String::as_str), Some(prep.slot_home.as_str()));
         assert!(prep.env.contains_key("SSH_CONNECTION"));
         assert_eq!(
+            prep.env.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
             prep.env.get("HTTPS_PROXY").map(String::as_str),
             Some("http://127.0.0.1:7891")
         );
         assert!(prep.shell_cmd_ps.contains("$env:SSH_CONNECTION="));
+        assert!(prep.shell_cmd_ps.contains("$env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE='1'"));
         assert!(prep.shell_cmd_ps.contains("$env:HTTPS_PROXY='http://127.0.0.1:7891'"));
         assert!(prep.shell_cmd_ps.contains("agy '--model' 'gemini-4-neon'"));
         assert!(prep.shell_cmd_sh.contains("SSH_CONNECTION="));
+        assert!(prep.shell_cmd_sh.contains("AGY_CLI_FORCE_FILE_TOKEN_STORAGE='1'"));
         assert!(prep.shell_cmd_sh.contains("HTTPS_PROXY='http://127.0.0.1:7891'"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_collect_hub_daemon_dirs_includes_primary_slot_and_acc() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ghub_daemon_dirs_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let real_home = tmp.join("home");
+        let inst_root = tmp.join("instances");
+        std::fs::create_dir_all(inst_root.join("slot-1")).unwrap();
+        std::fs::create_dir_all(inst_root.join("acc-orange-gmail-com")).unwrap();
+        std::fs::create_dir_all(inst_root.join("cli-temp")).unwrap();
+
+        let dirs = collect_hub_daemon_dirs(&real_home, &inst_root);
+        let ids: HashSet<String> = dirs.iter().map(|(id, _)| id.clone()).collect();
+        assert!(ids.contains("primary"));
+        assert!(ids.contains("slot-1"));
+        assert!(ids.contains("acc-orange-gmail-com"));
+        assert!(!ids.contains("cli-temp"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

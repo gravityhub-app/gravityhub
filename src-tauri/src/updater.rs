@@ -36,6 +36,16 @@ pub fn current_platform_key() -> String {
 pub fn builtin_changelog() -> Vec<ReleaseChangelogEntry> {
     vec![
         ReleaseChangelogEntry {
+            version: "0.4.5".to_string(),
+            published_at: "2026-12-25".to_string(),
+            title: "Fix macOS Isolated Sub-Window Sign-In Prompt, acc-* Daemon Discovery & Primary Window Close".to_string(),
+            notes: vec![
+                "Injected `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` alongside `SSH_CONNECTION` across all isolated desktop sub-window (`launch_new_slot`, `restart_slot_antigravity_app`, `open_same_account_window`) and CLI slot launch paths, fixing the macOS unlocked-Keychain regression where Antigravity 2.40+ ignored `SSH_CONNECTION` and prompted `Continue with Google` on sub-windows".to_string(),
+                "Fixed `merge_hub_daemon_files` to discover `acc-*` isolated slot `daemon/hub_*.json` descriptors in addition to legacy `slot-*` directories so live account verification and active session tracking work accurately for dedicated account windows".to_string(),
+                "Enabled closing the official Antigravity primary window directly from the Workspace running-windows strip with a confirmation modal (highlighting active running sessions if busy) without affecting any isolated sub-windows".to_string(),
+            ],
+        },
+        ReleaseChangelogEntry {
             version: "0.4.4".to_string(),
             published_at: "2026-12-23".to_string(),
             title: "Restore Official Hub User-Agent, Gemini-First Pools & Streaming Slow Refresh".to_string(),

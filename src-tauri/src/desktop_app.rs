@@ -654,7 +654,7 @@ async fn close_instance(
     let slot_owned = slot_id.clone();
     tokio::task::spawn_blocking(move || instances::close_slot_window(&slot_owned, pid))
         .await
-        .map_err(|e| format!("关闭副窗任务失败: {e}"))??;
+        .map_err(|e| format!("关闭窗口任务失败: {e}"))??;
     // 关闭并确认退出后立即刷新实例缓存与托盘提示，彻底消灭关闭后界面滞留 2 个窗口的问题
     let _ = daemon::refresh_instances_cache(state.inner()).await;
     let st = state.inner().clone();

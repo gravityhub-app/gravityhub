@@ -211,6 +211,13 @@ export function WorkspacePage({
     email: string;
     restart: boolean;
   } | null>(null);
+  const [confirmClosePrimary, setConfirmClosePrimary] = useState<{
+    slotId: string;
+    pid: number;
+    email: string | null;
+    busy: boolean;
+    activeCount: number;
+  } | null>(null);
   const [confirmCliSwitchEmail, setConfirmCliSwitchEmail] = useState<string | null>(null);
   const [confirmRemoveAccount, setConfirmRemoveAccount] = useState<AccountView | null>(null);
   const [proxyModalAccount, setProxyModalAccount] = useState<AccountView | null>(null);
@@ -915,13 +922,26 @@ export function WorkspacePage({
                     <ArrowRightLeft size={12} />
                     <span>换号</span>
                   </button>
-                  {!inst.is_primary && inst.pid && (
+                  {inst.pid && (
                     <button
                       type="button"
                       className="btn btn-sm btn-danger"
                       disabled={busyAction !== null}
-                      title="关闭此副窗"
-                      onClick={() => onCloseInstance(inst.slot_id, inst.pid!)}
+                      title={inst.is_primary ? '关闭官方主窗（需二次确认）' : '关闭此副窗'}
+                      aria-label={inst.is_primary ? '关闭官方主窗' : '关闭此副窗'}
+                      onClick={() => {
+                        if (inst.is_primary) {
+                          setConfirmClosePrimary({
+                            slotId: inst.slot_id,
+                            pid: inst.pid!,
+                            email: inst.email,
+                            busy: inst.busy,
+                            activeCount: inst.active_sessions.filter((s) => s.status === 'running').length,
+                          });
+                        } else {
+                          onCloseInstance(inst.slot_id, inst.pid!);
+                        }
+                      }}
                     >
                       <X size={12} />
                     </button>
@@ -2201,6 +2221,93 @@ export function WorkspacePage({
               >
                 <ArrowRightLeft size={13} />
                 <span>我已了解，确认切换</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Close Primary Window Modal */}
+      {confirmClosePrimary && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 66,
+            background: 'rgba(15, 23, 42, 0.42)',
+            backdropFilter: 'blur(2px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+          onClick={() => setConfirmClosePrimary(null)}
+        >
+          <div
+            className="card"
+            style={{ width: 450, maxWidth: '92vw', boxShadow: 'var(--shadow-modal)', display: 'flex', flexDirection: 'column', gap: 12 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="section-header" style={{ marginBottom: 0 }}>
+              <div className="section-title">
+                <AlertTriangle size={16} color="var(--status-danger)" />
+                <span>确认关闭官方主账号窗口</span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                aria-label="关闭弹窗"
+                onClick={() => setConfirmClosePrimary(null)}
+              >
+                <X size={13} />
+              </button>
+            </div>
+            <div
+              className="sub-card"
+              style={{
+                padding: '10px 12px',
+                fontSize: 12.5,
+                lineHeight: 1.6,
+                color: 'var(--text-secondary)',
+                borderColor: confirmClosePrimary.busy
+                  ? 'rgba(220, 38, 38, 0.38)'
+                  : 'rgba(217, 119, 6, 0.35)',
+                background: confirmClosePrimary.busy
+                  ? 'rgba(239, 68, 68, 0.06)'
+                  : 'rgba(245, 158, 11, 0.06)',
+              }}
+            >
+              <div>
+                即将关闭正在运行的官方 Antigravity 主账号窗口
+                {confirmClosePrimary.email ? (
+                  <>
+                    （<strong style={{ color: 'var(--text-primary)' }}>{confirmClosePrimary.email}</strong>）
+                  </>
+                ) : null}
+                。仅终止主窗及其独立语言服务，绝不影响其他已打开的隔离副窗。
+              </div>
+              {confirmClosePrimary.busy && (
+                <div style={{ marginTop: 6, color: 'var(--status-danger)', fontWeight: 600 }}>
+                  当前检测到 {confirmClosePrimary.activeCount || 1} 个对话正在运行，直接关闭将中断正在进行的生成任务。
+                </div>
+              )}
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button type="button" className="btn" onClick={() => setConfirmClosePrimary(null)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={() => {
+                  const target = confirmClosePrimary;
+                  setConfirmClosePrimary(null);
+                  onCloseInstance(target.slotId, target.pid);
+                }}
+              >
+                <X size={13} />
+                <span>确认关闭主窗</span>
               </button>
             </div>
           </div>

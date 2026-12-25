@@ -338,7 +338,7 @@ export function App() {
                 onCloseInstance={(slotId, pid) =>
                   runAction('close', async () => {
                     await api.closeInstance(slotId, pid);
-                    return `已关闭 ${slotId}`;
+                    return slotId === 'primary' ? '已关闭主账号窗口' : `已关闭 ${slotId}`;
                   })
                 }
                 onRefreshInstances={() =>
