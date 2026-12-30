@@ -239,7 +239,7 @@ pub struct AccountRecord {
     #[serde(default)]
     pub disabled: bool,
     #[serde(default)]
-    pub tos_status: String, // "ok" | "tos_violation" | "validation_required" | "auth_expired" | "scope_outdated" | "unknown"
+    pub tos_status: String, // "ok" | "tos_violation" | "validation_required" | "unsupported_location" | "auth_expired" | "scope_outdated" | "suspended" | "unknown"
     #[serde(default)]
     pub tos_reason: Option<String>,
     #[serde(default)]
@@ -259,11 +259,16 @@ pub struct AccountRecord {
 }
 
 impl AccountRecord {
-    /// Returns true if this account is blocked by TOS, Google verification, expired OAuth credentials, or missing required scopes.
+    /// Returns true if this account is blocked by TOS, Google verification, unsupported location, expired OAuth credentials, or missing required scopes.
     pub fn is_restricted_tos(&self) -> bool {
         matches!(
             self.tos_status.as_str(),
-            "tos_violation" | "validation_required" | "auth_expired" | "scope_outdated" | "suspended"
+            "tos_violation"
+                | "validation_required"
+                | "unsupported_location"
+                | "auth_expired"
+                | "scope_outdated"
+                | "suspended"
         )
     }
 
@@ -1101,4 +1106,21 @@ mod tests {
         assert_eq!(settings.failover.threshold_pct, 8.0);
     }
 
+    #[test]
+    fn test_unsupported_location_is_restricted_and_unschedulable() {
+        let mut acc: AccountRecord = serde_json::from_str(
+            r#"{
+                "email": "geo@example.com",
+                "refresh_token": "1//rt",
+                "tos_status": "unsupported_location"
+            }"#,
+        )
+        .unwrap();
+        assert!(acc.is_restricted_tos());
+        assert!(!acc.is_schedulable());
+
+        acc.tos_status = "ok".to_string();
+        assert!(!acc.is_restricted_tos());
+        assert!(acc.is_schedulable());
+    }
 }

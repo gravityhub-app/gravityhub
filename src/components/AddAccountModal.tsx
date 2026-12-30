@@ -12,7 +12,11 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
-import type { PasteImportReport } from '../types';
+import type { AccountView, PasteImportReport } from '../types';
+import {
+  isRestrictedTosStatus,
+  RestrictedAccountPanel,
+} from './RestrictedAccountModal';
 import { TierBadge } from './TierBadge';
 
 interface AddAccountModalProps {
@@ -20,21 +24,67 @@ interface AddAccountModalProps {
   onOAuthLogin: () => Promise<void> | void;
   onMigrateLegacy: () => Promise<void> | void;
   onImported: (summary: string) => Promise<void> | void;
+  onRecheckAccount?: (email: string) => Promise<void> | void;
+  onNotify?: (msg: string) => void;
+  onRefreshDashboard?: () => Promise<void> | void;
   onClose: () => void;
+}
+
+function extractEmailsFromText(text: string): string[] {
+  const matches = text.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g);
+  if (!matches) return [];
+  return Array.from(new Set(matches.map((m) => m.toLowerCase())));
 }
 
 export function AddAccountModal({
   busyAction,
-  onOAuthLogin,
+  onOAuthLogin: _onOAuthLogin,
   onMigrateLegacy,
   onImported,
+  onRecheckAccount,
+  onNotify,
+  onRefreshDashboard,
   onClose,
 }: AddAccountModalProps) {
   const [pasteText, setPasteText] = useState('');
   const [copiedLink, setCopiedLink] = useState(false);
   const [verifying, setVerifying] = useState(false);
+  const [oauthBusy, setOauthBusy] = useState(false);
   const [report, setReport] = useState<PasteImportReport | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
+  const [restrictedAccounts, setRestrictedAccounts] = useState<AccountView[]>([]);
+
+  const inspectImportedAccounts = async (
+    candidateEmails: string[],
+    beforeSnapshotMap?: Map<string, number>,
+  ) => {
+    try {
+      const latest = await api.getDashboard(false);
+      const matched = new Map<string, AccountView>();
+
+      const lowerCandidates = new Set(candidateEmails.map((e) => e.toLowerCase()));
+      for (const acc of latest.accounts) {
+        const key = acc.email.toLowerCase();
+        if (lowerCandidates.has(key)) {
+          matched.set(key, acc);
+          continue;
+        }
+        if (beforeSnapshotMap) {
+          const prevAdded = beforeSnapshotMap.get(key);
+          if (prevAdded === undefined || acc.added_at > prevAdded) {
+            matched.set(key, acc);
+          }
+        }
+      }
+
+      const restricted = Array.from(matched.values()).filter((acc) =>
+        isRestrictedTosStatus(acc.tos_status),
+      );
+      setRestrictedAccounts(restricted);
+    } catch {
+      // Non-fatal: keep import summary visible even if snapshot refresh fails
+    }
+  };
 
   const handleCopyAuthLink = async () => {
     try {
@@ -47,12 +97,36 @@ export function AddAccountModal({
     }
   };
 
+  const handleOAuthDirect = async () => {
+    setOauthBusy(true);
+    setErrMsg(null);
+    setRestrictedAccounts([]);
+    let beforeMap = new Map<string, number>();
+    try {
+      const before = await api.getDashboard(false);
+      beforeMap = new Map(before.accounts.map((a) => [a.email.toLowerCase(), a.added_at]));
+    } catch {
+      // Ignore pre-snapshot error
+    }
+    try {
+      const msg = await api.oauthLoginAccount();
+      await onImported(msg);
+      const emailsFromMsg = extractEmailsFromText(msg);
+      await inspectImportedAccounts(emailsFromMsg, beforeMap);
+    } catch (err) {
+      setErrMsg(String(err));
+    } finally {
+      setOauthBusy(false);
+    }
+  };
+
   const handleVerifyAndImport = async () => {
     const text = pasteText.trim();
     if (!text) return;
     setVerifying(true);
     setErrMsg(null);
     setReport(null);
+    setRestrictedAccounts([]);
     try {
       const res = await api.importPastedAccounts(text);
       setReport(res);
@@ -61,6 +135,10 @@ export function AddAccountModal({
           setPasteText('');
         }
         await onImported(res.summary);
+        const importedEmails = res.items
+          .filter((it) => it.status === 'added' || it.status === 'updated')
+          .map((it) => it.email);
+        await inspectImportedAccounts(importedEmails);
       }
     } catch (err) {
       setErrMsg(String(err));
@@ -68,6 +146,33 @@ export function AddAccountModal({
       setVerifying(false);
     }
   };
+
+  const handleRecheckRestricted = async (email: string) => {
+    if (onRecheckAccount) {
+      await onRecheckAccount(email);
+    } else {
+      const msg = await api.recheckAccount(email);
+      onNotify?.(msg);
+    }
+    await onRefreshDashboard?.();
+    try {
+      const latest = await api.getDashboard(false);
+      setRestrictedAccounts((prev) =>
+        prev
+          .map((cur) => {
+            const updated = latest.accounts.find(
+              (a) => a.email.toLowerCase() === cur.email.toLowerCase(),
+            );
+            return updated ?? cur;
+          })
+          .filter((acc) => isRestrictedTosStatus(acc.tos_status)),
+      );
+    } catch {
+      // Keep current state
+    }
+  };
+
+  const anyBusy = busyAction !== null || verifying || oauthBusy;
 
   return (
     <div
@@ -115,16 +220,16 @@ export function AddAccountModal({
             <button
               type="button"
               className="btn btn-primary"
-              disabled={busyAction !== null || verifying}
-              onClick={onOAuthLogin}
+              disabled={anyBusy}
+              onClick={handleOAuthDirect}
             >
-              <Globe size={13} />
-              <span>{busyAction === 'oauth' ? '等待浏览器授权...' : '打开浏览器直接登录'}</span>
+              {oauthBusy ? <Loader2 size={13} className="spin" /> : <Globe size={13} />}
+              <span>{oauthBusy || busyAction === 'oauth' ? '等待浏览器授权...' : '打开浏览器直接登录'}</span>
             </button>
             <button
               type="button"
               className="btn"
-              disabled={verifying}
+              disabled={verifying || oauthBusy}
               onClick={handleCopyAuthLink}
               title="复制到独立浏览器 / 指纹浏览器打开登录，再把跳转后的 localhost 链接粘贴到下方即可"
             >
@@ -134,7 +239,7 @@ export function AddAccountModal({
             <button
               type="button"
               className="btn"
-              disabled={busyAction !== null || verifying}
+              disabled={anyBusy}
               onClick={onMigrateLegacy}
             >
               <Download size={13} />
@@ -204,7 +309,7 @@ export function AddAccountModal({
             <button
               type="button"
               className="btn btn-primary"
-              disabled={!pasteText.trim() || verifying}
+              disabled={!pasteText.trim() || verifying || oauthBusy}
               onClick={handleVerifyAndImport}
             >
               {verifying ? <Loader2 size={13} className="spin" /> : <CheckCircle2 size={13} />}
@@ -277,6 +382,29 @@ export function AddAccountModal({
                     {it.status === 'added' ? '已新增' : it.status === 'updated' ? '已更新' : '失败'}
                   </span>
                 </div>
+              ))}
+            </div>
+          )}
+
+          {restrictedAccounts.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--status-warn)' }}>
+                导入成功，但检测到以下账号存在使用限制，请按指引处理后再重新检测：
+              </div>
+              {restrictedAccounts.map((acc) => (
+                <RestrictedAccountPanel
+                  key={acc.email}
+                  account={acc}
+                  onRecheck={handleRecheckRestricted}
+                  onOAuthLogin={handleOAuthDirect}
+                  onNotify={onNotify}
+                  onRecovered={() => {
+                    setRestrictedAccounts((prev) =>
+                      prev.filter((item) => item.email.toLowerCase() !== acc.email.toLowerCase()),
+                    );
+                  }}
+                  compact
+                />
               ))}
             </div>
           )}

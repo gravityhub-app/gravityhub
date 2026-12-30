@@ -205,7 +205,17 @@ export function FamilyPage({ accounts, onNotify, onRefreshDashboard }: FamilyPag
   const [ruleWebhook, setRuleWebhook] = useState('');
 
   const healthyAccounts = useMemo(
-    () => accounts.filter((a) => !a.disabled && a.tos_status !== 'tos_violation'),
+    () =>
+      accounts.filter(
+        (a) =>
+          !a.disabled &&
+          a.tos_status !== 'tos_violation' &&
+          a.tos_status !== 'suspended' &&
+          a.tos_status !== 'validation_required' &&
+          a.tos_status !== 'auth_expired' &&
+          a.tos_status !== 'scope_outdated' &&
+          a.tos_status !== 'unsupported_location',
+      ),
     [accounts],
   );
 

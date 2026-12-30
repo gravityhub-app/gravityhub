@@ -376,6 +376,8 @@ async fn probe_all_tos(state: State<'_, Arc<SharedState>>) -> Result<String, Str
             .filter(|acc| {
                 acc.tos_status == "tos_violation"
                     || acc.tos_status == "validation_required"
+                    || acc.tos_status == "unsupported_location"
+                    || acc.tos_status == "suspended"
                     || acc.tos_status == "auth_expired"
                     || acc.tos_status == "scope_outdated"
             })
@@ -591,6 +593,7 @@ async fn launch_slot_window(
     state: State<'_, Arc<SharedState>>,
     app: tauri::AppHandle,
     email: String,
+    force: Option<bool>,
 ) -> Result<String, String> {
     // 串行化保护，防止快速双击「新开窗口」并发算出同一个槽位或连弹 2 个窗口
     let _launch_guard = state.launch_slot_lock.lock().await;
@@ -605,6 +608,7 @@ async fn launch_slot_window(
             .cloned()
             .ok_or_else(|| format!("账号库中未找到 {em}"))?
     };
+    instances::check_launch_restriction(&acc, force.unwrap_or(false))?;
     let msg = match instances::launch_new_slot(&mut acc, exe_override.as_deref()).await {
         Ok(m) => m,
         Err(e) => {
@@ -682,14 +686,14 @@ async fn complete_oauth_callback_url(
     callback_url: String,
 ) -> Result<String, String> {
     let rec = oauth_login::complete_oauth_from_callback_url(&callback_url).await?;
-    let email = rec.email.clone();
+    let msg = instances::format_restricted_oauth_message("已通过回调链接完成授权并保存账号", &rec);
     {
         let mut guard = state.vault.lock().await;
         vault::clear_deleted_tombstone(&mut guard, &rec.email);
         vault::upsert_account(&mut guard, rec);
         vault::save_vault(&guard)?;
     }
-    Ok(format!("已通过回调链接完成授权并保存账号 {email}"))
+    Ok(msg)
 }
 
 #[tauri::command]
@@ -721,14 +725,14 @@ async fn delete_standalone_totp(id: String) -> Result<(), String> {
 #[tauri::command]
 async fn oauth_login_account(state: State<'_, Arc<SharedState>>) -> Result<String, String> {
     let rec = oauth_login::login_google_account_via_browser().await?;
-    let email = rec.email.clone();
+    let msg = instances::format_restricted_oauth_message("已通过浏览器授权登录并保存账号", &rec);
     {
         let mut guard = state.vault.lock().await;
         vault::clear_deleted_tombstone(&mut guard, &rec.email);
         vault::upsert_account(&mut guard, rec);
         vault::save_vault(&guard)?;
     }
-    Ok(format!("已通过浏览器授权登录并保存账号 {email}"))
+    Ok(msg)
 }
 
 #[tauri::command]

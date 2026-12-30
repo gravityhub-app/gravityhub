@@ -29,6 +29,7 @@ export function computeModelCoverageBaselineFromItems(
       item.tos_status === 'tos_violation' ||
       item.tos_status === 'suspended' ||
       item.tos_status === 'validation_required' ||
+      item.tos_status === 'unsupported_location' ||
       item.tos_status === 'auth_expired' ||
       item.tos_status === 'scope_outdated'
     ) {

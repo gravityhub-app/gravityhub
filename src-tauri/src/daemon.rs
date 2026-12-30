@@ -977,7 +977,7 @@ fn parse_reset_ts(opt: &Option<String>) -> Option<i64> {
 /// Returns true if any non-full quota pool on this account has already passed its `reset_time`
 /// since the last quota snapshot was fetched (`updated_at < reset_ts <= now_ts`).
 fn has_overdue_reset_window(acc: &AccountRecord, now_ts: i64) -> bool {
-    if !acc.is_schedulable() {
+    if !acc.is_schedulable() || acc.tos_status == "unsupported_location" {
         return false;
     }
     let Some(ref q) = acc.quota else {
@@ -1217,7 +1217,10 @@ async fn refresh_overdue_reset_accounts(
             if !running_emails.contains(&key) {
                 continue;
             }
-            if !acc.is_schedulable() || !has_overdue_reset_window(&acc, now) {
+            if !acc.is_schedulable()
+                || acc.tos_status == "unsupported_location"
+                || !has_overdue_reset_window(&acc, now)
+            {
                 continue;
             }
             if backoff_snap
@@ -1306,7 +1309,7 @@ pub fn collect_hot_account_emails(
     let mut hot: HashSet<String> = HashSet::new();
     let schedulable: HashSet<String> = accounts
         .iter()
-        .filter(|a| a.is_schedulable())
+        .filter(|a| a.is_schedulable() && a.tos_status != "unsupported_location")
         .map(|a| a.email.trim().to_lowercase())
         .collect();
 
@@ -1377,7 +1380,7 @@ let gw_enabled = false;
     let targets: Vec<AccountRecord> = accounts
         .into_iter()
         .filter(|acc| {
-            if !acc.is_schedulable() {
+            if !acc.is_schedulable() || acc.tos_status == "unsupported_location" {
                 return false;
             }
             let key = acc.email.trim().to_lowercase();
@@ -1511,6 +1514,7 @@ pub async fn run_silent_tos_and_quota_check_for_emails(
             || acc.tos_status == "scope_outdated"
             || acc.tos_status == "tos_violation"
             || acc.tos_status == "validation_required"
+            || acc.tos_status == "unsupported_location"
         {
             continue;
         }
@@ -1645,6 +1649,7 @@ pub async fn refresh_all_quotas_fast(
             || acc.tos_status == "auth_expired"
             || acc.tos_status == "scope_outdated"
             || acc.tos_status == "tos_violation"
+            || acc.tos_status == "unsupported_location"
         {
             continue;
         }
@@ -1875,30 +1880,71 @@ pub async fn recheck_single_account(
     let (status_out, msg, return_err) = match fetch_res {
         Ok(_) => {
             record_quota_attempt_outcome(state, &acc.email, true, Utc::now().timestamp()).await;
-            acc.tos_checked_at = Some(Utc::now().timestamp());
-            if acc.has_aicode_scope == Some(false) {
-                acc.tos_status = "scope_outdated".to_string();
-                acc.tos_reason = Some(
-                    "缺少新版客户端所需的 aicode 授权权限，请点击「重新登录」补齐".to_string(),
-                );
-                (
-                    "scope_outdated".to_string(),
-                    format!(
-                        "{} 缺少 aicode 授权权限，切入新版客户端会自动退出登录，请点击「重新登录」补齐",
-                        acc.email
-                    ),
+            let now_checked = Utc::now().timestamp();
+            if acc.tos_checked_at.is_none() {
+                acc.tos_checked_at = Some(now_checked);
+            }
+            match acc.tos_status.as_str() {
+                "validation_required" => {
+                    let text = if acc.appeal_url.is_some() {
+                        format!("{} 仍需完成 Google 账号身份验证（已刷新验证链接）", acc.email)
+                    } else {
+                        format!("{} 仍需完成 Google 账号身份验证", acc.email)
+                    };
+                    ("validation_required".to_string(), text, None)
+                }
+                "unsupported_location" => {
+                    if acc
+                        .appeal_url
+                        .as_deref()
+                        .map(|s| s.trim().is_empty())
+                        .unwrap_or(true)
+                    {
+                        acc.appeal_url = Some(
+                            crate::google_api::COUNTRY_ASSOCIATION_FORM_URL.to_string(),
+                        );
+                    }
+                    let msg = acc.tos_reason.clone().unwrap_or_else(|| {
+                        "Google 账号关联地区不受支持 (UNSUPPORTED_LOCATION)，请检测当前出口 IP 或申请更改账号关联地区".to_string()
+                    });
+                    (
+                        "unsupported_location".to_string(),
+                        format!("{}：{msg}", acc.email),
+                        None,
+                    )
+                }
+                "tos_violation" | "suspended" => (
+                    acc.tos_status.clone(),
+                    format!("{} 仍处于服务条款受限状态（TOS_VIOLATION）", acc.email),
                     None,
-                )
-            } else {
-                acc.disabled = false;
-                acc.tos_status = "ok".to_string();
-                acc.tos_reason = None;
-                acc.appeal_url = None;
-                (
-                    "ok".to_string(),
-                    format!("复核通过：{} 已恢复可用", acc.email),
-                    None,
-                )
+                ),
+                _ if acc.has_aicode_scope == Some(false) => {
+                    acc.tos_status = "scope_outdated".to_string();
+                    acc.tos_reason = Some(
+                        "缺少新版客户端所需的 aicode 授权权限，请点击「重新登录」补齐".to_string(),
+                    );
+                    acc.tos_checked_at = Some(now_checked);
+                    (
+                        "scope_outdated".to_string(),
+                        format!(
+                            "{} 缺少 aicode 授权权限，切入新版客户端会自动退出登录，请点击「重新登录」补齐",
+                            acc.email
+                        ),
+                        None,
+                    )
+                }
+                _ => {
+                    acc.disabled = false;
+                    acc.tos_status = "ok".to_string();
+                    acc.tos_reason = None;
+                    acc.appeal_url = None;
+                    acc.tos_checked_at = Some(now_checked);
+                    (
+                        "ok".to_string(),
+                        format!("复核通过：{} 已恢复可用", acc.email),
+                        None,
+                    )
+                }
             }
         }
         Err(e) => {
@@ -1919,8 +1965,28 @@ pub async fn recheck_single_account(
                     };
                     ("validation_required".to_string(), text, None)
                 }
-                "tos_violation" => (
-                    "tos_violation".to_string(),
+                "unsupported_location" => {
+                    if acc
+                        .appeal_url
+                        .as_deref()
+                        .map(|s| s.trim().is_empty())
+                        .unwrap_or(true)
+                    {
+                        acc.appeal_url = Some(
+                            crate::google_api::COUNTRY_ASSOCIATION_FORM_URL.to_string(),
+                        );
+                    }
+                    let msg = acc.tos_reason.clone().unwrap_or_else(|| {
+                        "Google 账号关联地区不受支持 (UNSUPPORTED_LOCATION)，请检测当前出口 IP 或申请更改账号关联地区".to_string()
+                    });
+                    (
+                        "unsupported_location".to_string(),
+                        format!("{}：{msg}", acc.email),
+                        None,
+                    )
+                }
+                "tos_violation" | "suspended" => (
+                    acc.tos_status.clone(),
                     format!("{} 仍处于服务条款受限状态（TOS_VIOLATION）", acc.email),
                     None,
                 ),
@@ -1969,6 +2035,9 @@ pub(crate) fn should_refresh_action_link(
     now_ts: i64,
     force_refresh: bool,
 ) -> bool {
+    if acc.tos_status == "unsupported_location" {
+        return false;
+    }
     if force_refresh {
         return true;
     }
@@ -1978,6 +2047,7 @@ pub(crate) fn should_refresh_action_link(
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
     match acc.tos_status.as_str() {
+        "unsupported_location" => false,
         "validation_required" => {
             if !has_url {
                 return true;
@@ -2011,9 +2081,20 @@ pub(crate) fn format_batch_action_links_text(
         .iter()
         .filter(|i| i.kind == "validation" && i.url.as_deref().map(|u| !u.trim().is_empty()).unwrap_or(false))
         .collect();
+    let mut location_items: Vec<&crate::models::AccountActionLinkResult> = items
+        .iter()
+        .filter(|i| {
+            i.tos_status == "unsupported_location"
+                && i.url.as_deref().map(|u| !u.trim().is_empty()).unwrap_or(false)
+        })
+        .collect();
     let mut appeal_items: Vec<&crate::models::AccountActionLinkResult> = items
         .iter()
-        .filter(|i| i.kind == "appeal" && i.url.as_deref().map(|u| !u.trim().is_empty()).unwrap_or(false))
+        .filter(|i| {
+            i.kind == "appeal"
+                && i.tos_status != "unsupported_location"
+                && i.url.as_deref().map(|u| !u.trim().is_empty()).unwrap_or(false)
+        })
         .collect();
 
     let cmp = |a: &&crate::models::AccountActionLinkResult,
@@ -2023,12 +2104,31 @@ pub(crate) fn format_batch_action_links_text(
             .then_with(|| a.email.cmp(&b.email))
     };
     validation_items.sort_by(cmp);
+    location_items.sort_by(cmp);
     appeal_items.sort_by(cmp);
 
     let mut sections: Vec<String> = Vec::new();
     if !validation_items.is_empty() {
         let mut lines = vec![format!("[需完成验证 ({})]", validation_items.len())];
         for (idx, item) in validation_items.iter().enumerate() {
+            let tier = item
+                .plan_tier
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("FREE");
+            lines.push(format!(
+                "{}. {} ({})\n{}",
+                idx + 1,
+                item.email,
+                tier,
+                item.url.as_deref().unwrap_or("")
+            ));
+        }
+        sections.push(lines.join("\n"));
+    }
+    if !location_items.is_empty() {
+        let mut lines = vec![format!("[地区不受支持·更换关联地区 ({})]", location_items.len())];
+        for (idx, item) in location_items.iter().enumerate() {
             let tier = item
                 .plan_tier
                 .as_deref()
@@ -2089,6 +2189,33 @@ pub async fn get_fresh_account_action_link(
             .ok_or_else(|| format!("账号库中未找到 {target}"))?
     };
 
+    if initial_acc.tos_status == "unsupported_location" {
+        let url = crate::google_api::COUNTRY_ASSOCIATION_FORM_URL.to_string();
+        if initial_acc.appeal_url.as_deref() != Some(url.as_str()) {
+            let mut guard = state.vault.lock().await;
+            if let Some(slot) = guard
+                .accounts
+                .iter_mut()
+                .find(|a| a.email.trim().to_lowercase() == target)
+            {
+                slot.appeal_url = Some(url.clone());
+                let _ = vault::save_vault(&guard);
+            }
+        }
+        return Ok(crate::models::AccountActionLinkResult {
+            email: initial_acc.email,
+            plan_tier: initial_acc.quota.as_ref().map(|q| q.plan_tier.clone()),
+            tos_status: "unsupported_location".to_string(),
+            kind: "appeal".to_string(),
+            url: Some(url),
+            refreshed: false,
+            checked_at: initial_acc.tos_checked_at,
+            ttl_secs: 0,
+            message: "Google 账号关联地区不受支持，请检测当前出口 IP 或打开表单申请更改关联地区"
+                .to_string(),
+        });
+    }
+
     let now = Utc::now().timestamp();
     let need_refresh = should_refresh_action_link(&initial_acc, now, force_refresh);
     let mut refreshed = false;
@@ -2148,6 +2275,21 @@ pub async fn get_fresh_account_action_link(
                 checked_at: acc.tos_checked_at,
                 ttl_secs: VALIDATION_LINK_FRESH_SECS,
                 message,
+            })
+        }
+        "unsupported_location" => {
+            let url = crate::google_api::COUNTRY_ASSOCIATION_FORM_URL.to_string();
+            Ok(crate::models::AccountActionLinkResult {
+                email: acc.email,
+                plan_tier,
+                tos_status: acc.tos_status,
+                kind: "appeal".to_string(),
+                url: Some(url),
+                refreshed,
+                checked_at: acc.tos_checked_at,
+                ttl_secs: 0,
+                message: "Google 账号关联地区不受支持，请检测当前出口 IP 或打开表单申请更改关联地区"
+                    .to_string(),
             })
         }
         "tos_violation" | "suspended" => {
@@ -2223,7 +2365,10 @@ pub async fn get_fresh_action_links_batch(
             .filter(|a| {
                 (want_validation && a.tos_status == "validation_required")
                     || (want_appeal
-                        && (a.tos_status == "tos_violation" || a.tos_status == "suspended"))
+                        && matches!(
+                            a.tos_status.as_str(),
+                            "tos_violation" | "suspended" | "unsupported_location"
+                        ))
             })
             .map(|a| a.email.clone())
             .collect()
@@ -2275,7 +2420,7 @@ pub async fn get_fresh_action_links_batch(
 /// Only accounts whose 7-day weekly window is untouched (100% full) qualify for weekly warmup.
 /// Intentionally ignores 5h windows so we never over-trigger short windows.
 pub fn is_weekly_warmup_candidate(acc: &AccountRecord, paid_only: bool) -> bool {
-    if !acc.is_schedulable() {
+    if !acc.is_schedulable() || acc.tos_status == "unsupported_location" {
         return false;
     }
     if acc.refresh_token.trim().is_empty() {
@@ -3761,6 +3906,11 @@ mod tests {
         // Appeal link missing -> refresh to populate
         let appeal_missing = mk("tos_violation", None, Some(now - 10));
         assert!(should_refresh_action_link(&appeal_missing, now, false));
+
+        // unsupported_location -> static country association form URL, never probes Google
+        let geo_blocked = mk("unsupported_location", None, Some(now - 86400));
+        assert!(!should_refresh_action_link(&geo_blocked, now, false));
+        assert!(!should_refresh_action_link(&geo_blocked, now, true));
     }
 
     #[test]
@@ -3799,14 +3949,28 @@ mod tests {
                 ttl_secs: 0,
                 message: String::new(),
             },
+            crate::models::AccountActionLinkResult {
+                email: "geo@example.com".to_string(),
+                plan_tier: Some("PRO".to_string()),
+                tos_status: "unsupported_location".to_string(),
+                kind: "appeal".to_string(),
+                url: Some(crate::google_api::COUNTRY_ASSOCIATION_FORM_URL.to_string()),
+                refreshed: false,
+                checked_at: Some(100),
+                ttl_secs: 0,
+                message: String::new(),
+            },
         ];
         let text = format_batch_action_links_text(&items);
         let ultra_idx = text.find("ultra@example.com").expect("ultra present");
         let free_idx = text.find("free@example.com").expect("free present");
+        let geo_idx = text.find("geo@example.com").expect("geo present");
         let ban_idx = text.find("ban@example.com").expect("ban present");
         assert!(ultra_idx < free_idx, "ULTRA_20X should sort before FREE");
-        assert!(free_idx < ban_idx, "Validation section should appear before appeal section");
+        assert!(free_idx < geo_idx, "Validation section should appear before location section");
+        assert!(geo_idx < ban_idx, "Location section should appear before appeal section");
         assert!(text.contains("[需完成验证 (2)]"));
+        assert!(text.contains("[地区不受支持·更换关联地区 (1)]"));
         assert!(text.contains("[服务条款受限·官方申诉 (1)]"));
     }
 
@@ -3863,17 +4027,28 @@ mod tests {
             mk_acc("overdue@example.com", "ok", false, false, &past_iso),
             mk_acc("idle_standby@example.com", "ok", false, false, &future_iso),
             mk_acc("banned@example.com", "tos_violation", false, true, &past_iso),
+            mk_acc("geo@example.com", "unsupported_location", false, true, &past_iso),
             mk_acc("disabled@example.com", "ok", true, true, &past_iso),
         ];
 
-        let insts = vec![InstanceInfo {
-            slot_id: "primary".to_string(),
-            display_name: "主窗口".to_string(),
-            is_primary: true,
-            running: true,
-            email: Some("running@example.com".to_string()),
-            ..Default::default()
-        }];
+        let insts = vec![
+            InstanceInfo {
+                slot_id: "primary".to_string(),
+                display_name: "主窗口".to_string(),
+                is_primary: true,
+                running: true,
+                email: Some("running@example.com".to_string()),
+                ..Default::default()
+            },
+            InstanceInfo {
+                slot_id: "acc-geo".to_string(),
+                display_name: "Geo副窗".to_string(),
+                is_primary: false,
+                running: true,
+                email: Some("geo@example.com".to_string()),
+                ..Default::default()
+            },
+        ];
         let mut fam = HashSet::new();
         fam.insert("family@example.com".to_string());
 
@@ -3884,6 +4059,7 @@ mod tests {
         assert!(!hot.contains("overdue@example.com"));
         assert!(!hot.contains("idle_standby@example.com"));
         assert!(!hot.contains("banned@example.com"));
+        assert!(!hot.contains("geo@example.com"));
         assert!(!hot.contains("disabled@example.com"));
 
         // When gateway is globally disabled, gw-only account should NOT be hot

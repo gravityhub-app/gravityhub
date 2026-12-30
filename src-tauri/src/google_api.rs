@@ -849,6 +849,133 @@ pub fn parse_aicode_scope_from_token_json(body: &Value) -> Option<bool> {
         .map(scope_contains_aicode)
 }
 
+pub(crate) const COUNTRY_ASSOCIATION_FORM_URL: &str =
+    "https://policies.google.com/country-association-form";
+
+/// Parse HTTP 200 `loadCodeAssist` `ineligibleTiers` and update `acc` eligibility metadata.
+/// Antigravity `language_server` treats any `ineligibleTiers` entry as `reason=ineligible`
+/// even when `currentTier` / `paidTier` are present, so we honor it directly.
+pub(crate) fn apply_load_code_assist_eligibility(
+    acc: &mut AccountRecord,
+    body: &Value,
+    now: i64,
+) -> Option<&'static str> {
+    let mut validation_match: Option<(Option<String>, Option<String>)> = None;
+    let mut location_match = false;
+    let mut tos_match: Option<(Option<String>, Option<String>)> = None;
+
+    if let Some(tiers) = body.get("ineligibleTiers").and_then(|v| v.as_array()) {
+        for tier in tiers {
+            let reason_code = tier
+                .get("reasonCode")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let reason_code_upper = reason_code.to_ascii_uppercase();
+            let reason_msg = tier
+                .get("reasonMessage")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let validation_url = tier
+                .get("validationUrl")
+                .or_else(|| tier.get("validation_url"))
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let appeal_url = tier
+                .get("appealUrl")
+                .or_else(|| tier.get("appeal_url"))
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            if reason_code_upper.contains("VALIDATION_REQUIRED") || validation_url.is_some() {
+                if validation_match.is_none()
+                    || (validation_match
+                        .as_ref()
+                        .map(|(_, u)| u.is_none())
+                        .unwrap_or(false)
+                        && validation_url.is_some())
+                {
+                    validation_match = Some((reason_msg, validation_url));
+                }
+            } else if reason_code_upper.contains("UNSUPPORTED_LOCATION") {
+                location_match = true;
+            } else if reason_code_upper.contains("TOS") || reason_code_upper.contains("SUSPEND") {
+                if tos_match.is_none() {
+                    let msg = reason_msg.or_else(|| {
+                        if !reason_code.is_empty() {
+                            Some(reason_code.to_string())
+                        } else {
+                            None
+                        }
+                    });
+                    tos_match = Some((msg, appeal_url));
+                }
+            }
+        }
+    }
+
+    if let Some((reason_msg, validation_url)) = validation_match {
+        let prev_status = acc.tos_status.clone();
+        acc.tos_status = "validation_required".to_string();
+        acc.tos_reason = Some(
+            reason_msg.unwrap_or_else(|| "需要完成 Google 账号身份验证".to_string()),
+        );
+        if let Some(u) = validation_url {
+            acc.appeal_url = Some(u);
+        } else if prev_status != "validation_required" {
+            acc.appeal_url = None;
+        }
+        acc.tos_checked_at = Some(now);
+        return Some("validation_required");
+    }
+
+    if location_match {
+        acc.tos_status = "unsupported_location".to_string();
+        acc.tos_reason = Some(
+            "Google 账号关联地区不受支持 (UNSUPPORTED_LOCATION)，请检测当前出口 IP 或申请更改账号关联地区"
+                .to_string(),
+        );
+        acc.appeal_url = Some(COUNTRY_ASSOCIATION_FORM_URL.to_string());
+        acc.tos_checked_at = Some(now);
+        return Some("unsupported_location");
+    }
+
+    if let Some((reason_msg, appeal_url)) = tos_match {
+        let prev_status = acc.tos_status.clone();
+        acc.tos_status = "tos_violation".to_string();
+        acc.tos_reason = Some(
+            reason_msg.unwrap_or_else(|| "Google 服务条款受限 (TOS_VIOLATION)".to_string()),
+        );
+        if let Some(u) = appeal_url {
+            acc.appeal_url = Some(u);
+        } else if prev_status != "tos_violation" {
+            acc.appeal_url = None;
+        }
+        acc.tos_checked_at = Some(now);
+        return Some("tos_violation");
+    }
+
+    if matches!(
+        acc.tos_status.as_str(),
+        "unknown" | "validation_required" | "unsupported_location"
+    ) && acc.has_aicode_scope != Some(false)
+    {
+        acc.tos_status = "ok".to_string();
+        acc.tos_reason = None;
+        acc.appeal_url = None;
+        acc.tos_checked_at = Some(now);
+        return Some("ok");
+    }
+
+    None
+}
+
 pub fn apply_aicode_scope_status(acc: &mut AccountRecord, has_aicode: Option<bool>) {
     match has_aicode {
         Some(true) => {
@@ -864,7 +991,11 @@ pub fn apply_aicode_scope_status(acc: &mut AccountRecord, has_aicode: Option<boo
             acc.has_aicode_scope = Some(false);
             if !matches!(
                 acc.tos_status.as_str(),
-                "tos_violation" | "suspended" | "validation_required" | "auth_expired"
+                "tos_violation"
+                    | "suspended"
+                    | "validation_required"
+                    | "unsupported_location"
+                    | "auth_expired"
             ) {
                 acc.tos_status = "scope_outdated".to_string();
                 acc.tos_reason = Some(SCOPE_OUTDATED_REASON.to_string());
@@ -1420,6 +1551,9 @@ async fn fetch_account_quota_from_base(
                             &mut raw_tier_for_log,
                             &mut plan_tier,
                         );
+                        // Do not return Err here: preserve updated tos_status/tos_reason/appeal_url/tos_checked_at
+                        // so callers persist HTTP 200 ineligibleTiers reliably.
+                        let _ = apply_load_code_assist_eligibility(acc, &v, now);
                     }
                 }
                 _ => {
@@ -2392,6 +2526,14 @@ pub async fn probe_account_tos(
                         acc.project_id = Some(pid.to_string());
                     }
                 }
+                if let Some(status) = apply_load_code_assist_eligibility(acc, &v, now) {
+                    if matches!(
+                        status,
+                        "validation_required" | "unsupported_location" | "tos_violation"
+                    ) {
+                        return Ok(status.to_string());
+                    }
+                }
             }
         }
         _ => {
@@ -3233,7 +3375,7 @@ mod tests {
             "TOS_VIOLATION on loadCodeAssist must abort without sending subsequent calls"
         );
 
-        // Forced full metadata check hitting HTTP 429 on loadCodeAssist must abort immediately (1 POST only)
+        // HTTP 429 on loadCodeAssist must abort immediately (1 POST only)
         calls.lock().unwrap().clear();
         mode.store(2, Ordering::Relaxed);
         let err429 = fetch_account_quota_from_base(&client, &mut acc, &base, true)
@@ -3245,6 +3387,172 @@ mod tests {
             vec!["/v1internal:loadCodeAssist".to_string()],
             "HTTP 429 on loadCodeAssist must abort without sending subsequent calls"
         );
+
+        server.abort();
+    }
+
+    fn make_test_account(status: &str) -> AccountRecord {
+        AccountRecord {
+            email: "elig@example.com".to_string(),
+            refresh_token: "1//dummy".to_string(),
+            access_token: Some("ya29.fresh".to_string()),
+            id_token: None,
+            expiry: Some(
+                (Utc::now() + Duration::seconds(3600))
+                    .format("%Y-%m-%dT%H:%M:%SZ")
+                    .to_string(),
+            ),
+            has_aicode_scope: Some(true),
+            project_id: None,
+            label: None,
+            source: "test".to_string(),
+            disabled: false,
+            tos_status: status.to_string(),
+            tos_reason: None,
+            appeal_url: None,
+            tos_checked_at: None,
+            quota: None,
+            totp_secret: None,
+            backup_codes: None,
+            proxy_url: None,
+            added_at: 0,
+        }
+    }
+
+    #[test]
+    fn test_load_code_assist_ineligible_validation_required() {
+        let mut acc = make_test_account("ok");
+        let body = json!({
+            "cloudaicompanionProject": "proj-val",
+            "ineligibleTiers": [{
+                "reasonCode": "VALIDATION_REQUIRED",
+                "reasonMessage": "Please verify your account to continue.",
+                "validationUrl": "https://accounts.google.com/signin/continue?plt=test123",
+                "tierId": "free-tier"
+            }]
+        });
+        let res = apply_load_code_assist_eligibility(&mut acc, &body, 1_765_500_000);
+        assert_eq!(res, Some("validation_required"));
+        assert_eq!(acc.tos_status, "validation_required");
+        assert_eq!(
+            acc.tos_reason.as_deref(),
+            Some("Please verify your account to continue.")
+        );
+        assert_eq!(
+            acc.appeal_url.as_deref(),
+            Some("https://accounts.google.com/signin/continue?plt=test123")
+        );
+        assert_eq!(acc.tos_checked_at, Some(1_765_500_000));
+    }
+
+    #[test]
+    fn test_load_code_assist_ineligible_unsupported_location_even_with_paid_tier() {
+        let mut acc = make_test_account("unknown");
+        let body = json!({
+            "cloudaicompanionProject": "proj-pro",
+            "currentTier": { "id": "standard-tier", "name": "Standard" },
+            "paidTier": { "id": "g1-pro-tier", "name": "Google AI Pro" },
+            "ineligibleTiers": [{
+                "reasonCode": "UNSUPPORTED_LOCATION",
+                "reasonMessage": "Your current account is not eligible for Antigravity, because it is not currently available in your location.",
+                "tierId": "free-tier"
+            }]
+        });
+        let res = apply_load_code_assist_eligibility(&mut acc, &body, 1_765_500_123);
+        assert_eq!(res, Some("unsupported_location"));
+        assert_eq!(acc.tos_status, "unsupported_location");
+        assert!(acc
+            .tos_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("UNSUPPORTED_LOCATION"));
+        assert_eq!(
+            acc.appeal_url.as_deref(),
+            Some(COUNTRY_ASSOCIATION_FORM_URL)
+        );
+        assert_eq!(acc.tos_checked_at, Some(1_765_500_123));
+    }
+
+    #[test]
+    fn test_load_code_assist_clears_stale_ineligible_when_empty() {
+        for stale in ["unknown", "validation_required", "unsupported_location"] {
+            let mut acc = make_test_account(stale);
+            acc.tos_reason = Some("stale reason".to_string());
+            acc.appeal_url = Some(COUNTRY_ASSOCIATION_FORM_URL.to_string());
+            let body = json!({
+                "cloudaicompanionProject": "proj-ok",
+                "paidTier": { "id": "g1-pro-tier" },
+                "ineligibleTiers": []
+            });
+            let res = apply_load_code_assist_eligibility(&mut acc, &body, 1_765_500_456);
+            assert_eq!(res, Some("ok"));
+            assert_eq!(acc.tos_status, "ok");
+            assert!(acc.tos_reason.is_none());
+            assert!(acc.appeal_url.is_none());
+            assert_eq!(acc.tos_checked_at, Some(1_765_500_456));
+        }
+
+        // Absent ineligibleTiers with scope_outdated must NOT overwrite scope_outdated
+        let mut outdated = make_test_account("unsupported_location");
+        outdated.has_aicode_scope = Some(false);
+        let body = json!({ "cloudaicompanionProject": "proj-scope" });
+        let res = apply_load_code_assist_eligibility(&mut outdated, &body, 1_765_500_789);
+        assert_eq!(res, None);
+        assert_eq!(outdated.tos_status, "unsupported_location");
+    }
+
+    #[tokio::test]
+    async fn test_fetch_account_quota_preserves_http_200_ineligible_tiers_without_err() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("");
+                    let body = if path.contains("loadCodeAssist") {
+                        r#"{"cloudaicompanionProject":"proj-geo","currentTier":{"id":"standard-tier"},"paidTier":{"id":"g1-pro-tier"},"ineligibleTiers":[{"reasonCode":"UNSUPPORTED_LOCATION","reasonMessage":"Not available in your location.","tierId":"free-tier"}]}"#
+                    } else if path.contains("retrieveUserQuotaSummary") {
+                        r#"{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":1.0,"resetTime":"2026-12-31T00:00:00Z"}]}]}"#
+                    } else {
+                        r#"{"models":{}}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mut acc = make_test_account("unknown");
+        acc.email = "geo@example.com".to_string();
+        let base = format!("http://{addr}");
+        let snap = fetch_account_quota_from_base(&client, &mut acc, &base, true)
+            .await
+            .expect("HTTP 200 ineligibleTiers must not return Err");
+        assert_eq!(snap.plan_tier, "PRO");
+        assert_eq!(acc.tos_status, "unsupported_location");
+        assert_eq!(
+            acc.appeal_url.as_deref(),
+            Some(COUNTRY_ASSOCIATION_FORM_URL)
+        );
+        assert!(acc.tos_checked_at.is_some());
 
         server.abort();
     }

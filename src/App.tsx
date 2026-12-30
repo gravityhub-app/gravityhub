@@ -328,10 +328,40 @@ export function App() {
                   showToast(summary);
                   await refreshDashboard();
                 }}
-                onSwitchSlot={(slotId, email, restartPrimary = true) =>
-                  runAction('switch', () => api.switchSlot(slotId, email, restartPrimary))
-                }
-                onLaunchSlot={(email) => runAction('launch', () => api.launchSlot(email))}
+                onSwitchSlot={async (slotId, email, restartPrimary = true) => {
+                  setBusyAction('switch');
+                  try {
+                    const msg = await api.switchSlot(slotId, email, restartPrimary);
+                    if (msg) showToast(msg);
+                    await refreshDashboard();
+                  } catch (err) {
+                    const raw = String(err);
+                    if (raw.includes('ACCOUNT_RESTRICTED:')) {
+                      await refreshDashboard();
+                      throw err;
+                    }
+                    showToast(`操作失败: ${raw}`);
+                  } finally {
+                    setBusyAction(null);
+                  }
+                }}
+                onLaunchSlot={async (email, force = false) => {
+                  setBusyAction('launch');
+                  try {
+                    const msg = await api.launchSlot(email, force);
+                    if (msg) showToast(msg);
+                    await refreshDashboard();
+                  } catch (err) {
+                    const raw = String(err);
+                    if (raw.includes('ACCOUNT_RESTRICTED:')) {
+                      await refreshDashboard();
+                      throw err;
+                    }
+                    showToast(`操作失败: ${raw}`);
+                  } finally {
+                    setBusyAction(null);
+                  }
+                }}
                 onFocusInstance={(pid) => {
                   api.focusInstance(pid).catch(() => {});
                 }}

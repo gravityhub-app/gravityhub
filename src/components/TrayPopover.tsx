@@ -190,6 +190,7 @@ export function TrayPopover() {
           a.tos_status !== 'tos_violation' &&
           a.tos_status !== 'suspended' &&
           a.tos_status !== 'validation_required' &&
+          a.tos_status !== 'unsupported_location' &&
           a.tos_status !== 'auth_expired' &&
           a.tos_status !== 'scope_outdated',
       )

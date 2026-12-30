@@ -46,7 +46,9 @@ export interface AccountView {
   tos_status:
     | 'ok'
     | 'tos_violation'
+    | 'suspended'
     | 'validation_required'
+    | 'unsupported_location'
     | 'auth_expired'
     | 'scope_outdated'
     | 'unknown'
@@ -70,6 +72,8 @@ export interface ProxyTestResult {
   normalized_proxy: string | null;
   latency_ms: number;
   egress_ip: string | null;
+  egress_country?: string | null;
+  egress_region?: string | null;
   http_status: number | null;
   error: string | null;
 }

@@ -16,6 +16,7 @@ import {
   LayoutGrid,
   LayoutPanelTop,
   List,
+  Loader2,
   Monitor,
   Play,
   Plus,
@@ -27,13 +28,21 @@ import {
   Terminal,
   Trash2,
   UserPlus,
+  Wifi,
   X,
 } from 'lucide-react';
-import { api } from '../api';
+import { api, isTauriRuntime } from '../api';
 import { AccountJsonModal } from '../components/AccountJsonModal';
 import { AccountProxyModal, formatProxyBadgeLabel } from '../components/AccountProxyModal';
 import { AddAccountModal } from '../components/AddAccountModal';
 import { computeModelCoverageBaseline, ModelCoverageBadge } from '../components/ModelCoverageBadge';
+import {
+  COUNTRY_ASSOCIATION_URL,
+  formatProxyEgressSummary,
+  isRestrictedTosStatus,
+  parseAccountRestrictedError,
+  RestrictedAccountModal,
+} from '../components/RestrictedAccountModal';
 import { isFreeTier, TierBadge } from '../components/TierBadge';
 import { TotpVaultModal } from '../components/TotpVaultModal';
 import type {
@@ -42,6 +51,7 @@ import type {
   AppSettings,
   DashboardSnapshot,
   NamedQuotaPool,
+  ProxyTestResult,
   QuotaRefreshProgress,
   SwitchEvent,
 } from '../types';
@@ -56,8 +66,8 @@ interface WorkspacePageProps {
   onOAuthLogin: () => void;
   onMigrateLegacy: () => void;
   onAccountsImported: (summary: string) => void;
-  onSwitchSlot: (slotId: string, email: string, restartPrimary?: boolean) => void;
-  onLaunchSlot: (email: string) => void;
+  onSwitchSlot: (slotId: string, email: string, restartPrimary?: boolean) => Promise<void> | void;
+  onLaunchSlot: (email: string, force?: boolean) => Promise<void> | void;
   onFocusInstance: (pid: number) => void;
   onCloseInstance: (slotId: string, pid: number) => void;
   onRefreshInstances: () => void;
@@ -183,10 +193,27 @@ export function WorkspacePage({
 }: WorkspacePageProps) {
   const [switchModalSlot, setSwitchModalSlot] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
-  const [showAbnormal, setShowAbnormal] = useState(false);
+  const [showAbnormal, setShowAbnormal] = useState<boolean>(() => {
+    if (!isTauriRuntime() && typeof window !== 'undefined') {
+      const sp = new URLSearchParams(window.location.search);
+      return sp.get('preview_abnormal') === '1' || Boolean(sp.get('preview_modal'));
+    }
+    return false;
+  });
   const [linkBusyKey, setLinkBusyKey] = useState<string | null>(null);
   const [copiedLinkKey, setCopiedLinkKey] = useState<string | null>(null);
   const [liveCheckedAtMap, setLiveCheckedAtMap] = useState<Record<string, number>>({});
+  const [proxyTestMap, setProxyTestMap] = useState<
+    Record<string, { loading: boolean; result?: ProxyTestResult }>
+  >({});
+  const [restrictedGuard, setRestrictedGuard] = useState<{
+    account: AccountView;
+    action: 'launch' | 'switch';
+    slotId?: string;
+    restart?: boolean;
+    reasonOverride?: string | null;
+  } | null>(null);
+  const [previewModalApplied, setPreviewModalApplied] = useState(false);
   const [showMigrateConvModal, setShowMigrateConvModal] = useState(false);
   const [convSources, setConvSources] = useState<
     Array<{ id: string; label: string; path: string; conversation_count: number }>
@@ -245,6 +272,17 @@ export function WorkspacePage({
     mode: 'copy' | 'open',
   ) => {
     const actionKey = `${mode}:${acc.email}`;
+    if (acc.tos_status === 'unsupported_location') {
+      const url = acc.appeal_url || COUNTRY_ASSOCIATION_URL;
+      if (mode === 'copy') {
+        await copyTextToClipboard(url);
+        markCopiedKey(actionKey);
+        onNotify('已复制地区变更申请链接');
+      } else {
+        await api.openExternalUrl(url);
+      }
+      return;
+    }
     setLinkBusyKey(actionKey);
     try {
       const res = await api.getAccountActionLink(acc.email, false);
@@ -394,7 +432,133 @@ export function WorkspacePage({
     return map;
   }, [snapshot.instances]);
 
-  const triggerSwitchSlot = (slotId: string, email: string, restart = true) => {
+  const handleTestAccountProxy = async (acc: AccountView) => {
+    const key = acc.email.toLowerCase();
+    setProxyTestMap((prev) => ({
+      ...prev,
+      [key]: { loading: true, result: prev[key]?.result },
+    }));
+    try {
+      const res = await api.testAccountProxy(acc.proxy_url ?? null);
+      setProxyTestMap((prev) => ({
+        ...prev,
+        [key]: { loading: false, result: res },
+      }));
+    } catch (err) {
+      setProxyTestMap((prev) => ({
+        ...prev,
+        [key]: {
+          loading: false,
+          result: {
+            ok: false,
+            proxy_mode: acc.proxy_url ? 'custom' : 'system',
+            normalized_proxy: acc.proxy_url ?? null,
+            latency_ms: 0,
+            egress_ip: null,
+            http_status: null,
+            error: String(err),
+          },
+        },
+      }));
+    }
+  };
+
+  const triggerLaunchSlot = async (email: string, force = false) => {
+    const acc = accountByEmail.get(email.toLowerCase());
+    if (!force && acc && isRestrictedTosStatus(acc.tos_status)) {
+      setRestrictedGuard({
+        account: acc,
+        action: 'launch',
+        reasonOverride: acc.tos_reason,
+      });
+      return;
+    }
+    try {
+      await onLaunchSlot(email, force);
+    } catch (err) {
+      const parsed = parseAccountRestrictedError(err);
+      if (parsed) {
+        const fallbackAcc: AccountView = acc ?? {
+          email,
+          label: null,
+          source: 'manual',
+          disabled: false,
+          tos_status: parsed.status,
+          tos_reason: parsed.reason,
+          appeal_url:
+            parsed.status === 'unsupported_location' ? COUNTRY_ASSOCIATION_URL : null,
+          tos_checked_at: null,
+          quota: null,
+          added_at: 0,
+          active_in_slots: [],
+          sort_score: -1000,
+        };
+        setRestrictedGuard({
+          account: {
+            ...fallbackAcc,
+            tos_status: parsed.status || fallbackAcc.tos_status,
+            tos_reason: parsed.reason || fallbackAcc.tos_reason,
+          },
+          action: 'launch',
+          reasonOverride: parsed.reason,
+        });
+      }
+    }
+  };
+
+  const executeSwitchSlotWithGuard = async (
+    slotId: string,
+    email: string,
+    restart = true,
+  ) => {
+    try {
+      await onSwitchSlot(slotId, email, restart);
+    } catch (err) {
+      const parsed = parseAccountRestrictedError(err);
+      if (parsed) {
+        const acc = accountByEmail.get(email.toLowerCase());
+        const fallbackAcc: AccountView = acc ?? {
+          email,
+          label: null,
+          source: 'manual',
+          disabled: false,
+          tos_status: parsed.status,
+          tos_reason: parsed.reason,
+          appeal_url:
+            parsed.status === 'unsupported_location' ? COUNTRY_ASSOCIATION_URL : null,
+          tos_checked_at: null,
+          quota: null,
+          added_at: 0,
+          active_in_slots: [],
+          sort_score: -1000,
+        };
+        setRestrictedGuard({
+          account: {
+            ...fallbackAcc,
+            tos_status: parsed.status || fallbackAcc.tos_status,
+            tos_reason: parsed.reason || fallbackAcc.tos_reason,
+          },
+          action: 'switch',
+          slotId,
+          restart,
+          reasonOverride: parsed.reason,
+        });
+      }
+    }
+  };
+
+  const triggerSwitchSlot = (slotId: string, email: string, restart = true, force = false) => {
+    const acc = accountByEmail.get(email.toLowerCase());
+    if (!force && acc && isRestrictedTosStatus(acc.tos_status)) {
+      setRestrictedGuard({
+        account: acc,
+        action: 'switch',
+        slotId,
+        restart,
+        reasonOverride: acc.tos_reason,
+      });
+      return;
+    }
     const inst = instanceBySlot.get(slotId);
     if (restart && inst?.running && inst.busy) {
       setConfirmBusySwitch({
@@ -408,7 +572,7 @@ export function WorkspacePage({
       setConfirmPrimarySwitch({ slotId, email, restart });
       return;
     }
-    onSwitchSlot(slotId, email, restart);
+    void executeSwitchSlotWithGuard(slotId, email, restart);
   };
 
   const handleOpenSameAccountWindow = async (slotId: string) => {
@@ -441,6 +605,7 @@ export function WorkspacePage({
         acc.tos_status === 'tos_violation' ||
         acc.tos_status === 'suspended' ||
         acc.tos_status === 'validation_required' ||
+        acc.tos_status === 'unsupported_location' ||
         acc.tos_status === 'auth_expired' ||
         acc.tos_status === 'scope_outdated'
       ) {
@@ -464,6 +629,43 @@ export function WorkspacePage({
     }
     return map;
   }, [snapshot.accounts]);
+
+  // Keep restricted guard modal synced with refreshed account state (auto-close if recovered)
+  useEffect(() => {
+    if (!restrictedGuard) return;
+    const latest = accountByEmail.get(restrictedGuard.account.email.toLowerCase());
+    if (!latest) return;
+    if (!isRestrictedTosStatus(latest.tos_status)) {
+      setRestrictedGuard(null);
+      return;
+    }
+    if (
+      latest.tos_status !== restrictedGuard.account.tos_status ||
+      latest.tos_reason !== restrictedGuard.account.tos_reason ||
+      latest.appeal_url !== restrictedGuard.account.appeal_url
+    ) {
+      setRestrictedGuard((prev) =>
+        prev ? { ...prev, account: latest, reasonOverride: latest.tos_reason } : null,
+      );
+    }
+  }, [accountByEmail, restrictedGuard]);
+
+  // Optional preview-only query param (?preview_modal=unsupported_location) for visual QA
+  useEffect(() => {
+    if (previewModalApplied || isTauriRuntime() || typeof window === 'undefined') return;
+    const modalStatus = new URLSearchParams(window.location.search).get('preview_modal');
+    if (!modalStatus) return;
+    const target = snapshot.accounts.find((a) => a.tos_status === modalStatus);
+    if (target) {
+      setPreviewModalApplied(true);
+      setShowAbnormal(true);
+      setRestrictedGuard({
+        account: target,
+        action: 'launch',
+        reasonOverride: target.tos_reason,
+      });
+    }
+  }, [previewModalApplied, snapshot.accounts]);
 
   const effectiveCliTarget = useMemo(() => {
     if (
@@ -655,7 +857,7 @@ export function WorkspacePage({
               type="button"
               className="btn btn-primary"
               disabled={!bestIdleAccount || busyAction !== null}
-              onClick={() => bestIdleAccount && onLaunchSlot(bestIdleAccount.email)}
+              onClick={() => bestIdleAccount && void triggerLaunchSlot(bestIdleAccount.email)}
               title={
                 runningInstancesCount >= 2
                   ? `当前已运行 ${runningInstancesCount} 个桌面窗口；日常建议保持在 2 个以内以降低多号并发池化风险（点击仍可继续开窗）`
@@ -882,71 +1084,55 @@ export function WorkspacePage({
               }}
             >
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0, flex: 1 }}>
                   <span
                     className={`pulse-dot ${
                       inst.pending_failover ? 'warn' : inst.busy ? 'busy' : ''
                     }`}
+                    style={{ flexShrink: 0 }}
                   />
-                  <span style={{ fontWeight: 600, fontSize: 13 }}>{inst.display_name}</span>
-                  {inst.is_primary && <span className="badge badge-info">主账号</span>}
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-                  {inst.pid && (
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      title="将该窗口置顶显示到屏幕最前"
-                      onClick={() => onFocusInstance(inst.pid!)}
-                    >
-                      <Focus size={12} />
-                      <span>置顶</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={busyAction !== null}
-                    title="使用同一账号与同一身份目录再开一个原生窗口（适合一窗本机、一窗 SSH 远程）"
-                    onClick={() => handleOpenSameAccountWindow(inst.slot_id)}
+                  <span
+                    style={{
+                      fontWeight: 600,
+                      fontSize: 13,
+                      whiteSpace: 'nowrap',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                    }}
                   >
-                    <PlusSquare size={12} />
-                    <span>新开窗口</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={busyAction !== null}
-                    onClick={() => setSwitchModalSlot(inst.slot_id)}
-                  >
-                    <ArrowRightLeft size={12} />
-                    <span>换号</span>
-                  </button>
-                  {inst.pid && (
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-danger"
-                      disabled={busyAction !== null}
-                      title={inst.is_primary ? '关闭官方主窗（需二次确认）' : '关闭此副窗'}
-                      aria-label={inst.is_primary ? '关闭官方主窗' : '关闭此副窗'}
-                      onClick={() => {
-                        if (inst.is_primary) {
-                          setConfirmClosePrimary({
-                            slotId: inst.slot_id,
-                            pid: inst.pid!,
-                            email: inst.email,
-                            busy: inst.busy,
-                            activeCount: inst.active_sessions.filter((s) => s.status === 'running').length,
-                          });
-                        } else {
-                          onCloseInstance(inst.slot_id, inst.pid!);
-                        }
-                      }}
-                    >
-                      <X size={12} />
-                    </button>
+                    {inst.display_name}
+                  </span>
+                  {inst.is_primary && (
+                    <span className="badge badge-info" style={{ flexShrink: 0, whiteSpace: 'nowrap' }}>
+                      主账号
+                    </span>
                   )}
                 </div>
+                {inst.pid && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-danger"
+                    style={{ flexShrink: 0, padding: '0 7px' }}
+                    disabled={busyAction !== null}
+                    title={inst.is_primary ? '关闭官方主窗（需二次确认）' : '关闭此副窗'}
+                    aria-label={inst.is_primary ? '关闭官方主窗' : '关闭此副窗'}
+                    onClick={() => {
+                      if (inst.is_primary) {
+                        setConfirmClosePrimary({
+                          slotId: inst.slot_id,
+                          pid: inst.pid!,
+                          email: inst.email,
+                          busy: inst.busy,
+                          activeCount: inst.active_sessions.filter((s) => s.status === 'running').length,
+                        });
+                      } else {
+                        onCloseInstance(inst.slot_id, inst.pid!);
+                      }
+                    }}
+                  >
+                    <X size={12} />
+                  </button>
+                )}
               </div>
 
               <div
@@ -1030,6 +1216,52 @@ export function WorkspacePage({
                   进行中：{inst.active_sessions[0].title}
                 </div>
               )}
+
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  flexWrap: 'wrap',
+                  marginTop: 'auto',
+                  paddingTop: 6,
+                  borderTop: '1px solid var(--border-subtle)',
+                }}
+              >
+                {inst.pid && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ whiteSpace: 'nowrap' }}
+                    title="将该窗口置顶显示到屏幕最前"
+                    onClick={() => onFocusInstance(inst.pid!)}
+                  >
+                    <Focus size={12} />
+                    <span>置顶</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ whiteSpace: 'nowrap' }}
+                  disabled={busyAction !== null}
+                  title="使用同一账号与同一身份目录再开一个原生窗口（适合一窗本机、一窗 SSH 远程）"
+                  onClick={() => handleOpenSameAccountWindow(inst.slot_id)}
+                >
+                  <PlusSquare size={12} />
+                  <span>新开窗口</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ whiteSpace: 'nowrap', marginLeft: 'auto' }}
+                  disabled={busyAction !== null}
+                  onClick={() => setSwitchModalSlot(inst.slot_id)}
+                >
+                  <ArrowRightLeft size={12} />
+                  <span>换号</span>
+                </button>
+              </div>
             </div>
           ))}
         </div>
@@ -1404,7 +1636,7 @@ export function WorkspacePage({
                         type="button"
                         className="btn btn-sm"
                         disabled={busyAction !== null}
-                        onClick={() => onLaunchSlot(acc.email)}
+                        onClick={() => void triggerLaunchSlot(acc.email)}
                         title="使用此账号新开一个独立多开窗口"
                       >
                         {busyAction === 'launch' ? '启动中...' : '新开窗'}
@@ -1592,7 +1824,7 @@ export function WorkspacePage({
                             type="button"
                             className="btn btn-sm"
                             disabled={busyAction !== null}
-                            onClick={() => onLaunchSlot(acc.email)}
+                            onClick={() => void triggerLaunchSlot(acc.email)}
                           >
                             {busyAction === 'launch' ? '启动中...' : '新开窗口'}
                           </button>
@@ -1709,18 +1941,25 @@ export function WorkspacePage({
                   const isTosBanned =
                     acc.tos_status === 'tos_violation' || acc.tos_status === 'suspended';
                   const isValidationRequired = acc.tos_status === 'validation_required';
+                  const isUnsupportedLocation = acc.tos_status === 'unsupported_location';
                   const isAuthExpired = acc.tos_status === 'auth_expired';
                   const isScopeOutdated = acc.tos_status === 'scope_outdated';
                   const isDisabledUnknown =
-                    !isTosBanned && !isValidationRequired && !isAuthExpired && !isScopeOutdated;
+                    !isTosBanned &&
+                    !isValidationRequired &&
+                    !isUnsupportedLocation &&
+                    !isAuthExpired &&
+                    !isScopeOutdated;
                   const needsRelogin = isAuthExpired || isScopeOutdated || isDisabledUnknown;
-                  const hasActionLinkFlow = isValidationRequired || isTosBanned;
+                  const hasActionLinkFlow =
+                    isValidationRequired || isTosBanned || isUnsupportedLocation;
                   const isRechecking = busyAction === `recheck:${acc.email}`;
                   const copyKey = `copy:${acc.email}`;
                   const openKey = `open:${acc.email}`;
                   const isCopying = linkBusyKey === copyKey;
                   const isOpening = linkBusyKey === openKey;
                   const isCopied = copiedLinkKey === copyKey;
+                  const proxyState = proxyTestMap[acc.email.toLowerCase()];
                   const effectiveCheckedAt =
                     liveCheckedAtMap[acc.email.toLowerCase()] ?? acc.tos_checked_at;
                   const freshness = isValidationRequired
@@ -1735,135 +1974,196 @@ export function WorkspacePage({
                       className="sub-card"
                       style={{
                         display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 10,
-                        flexWrap: 'wrap',
+                        flexDirection: 'column',
+                        gap: isUnsupportedLocation ? 8 : 0,
                         padding: '8px 12px',
-                        opacity: 0.9,
+                        opacity: 0.92,
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                        <span style={{ fontWeight: 500, color: 'var(--text-secondary)' }}>
-                          {acc.email}
-                        </span>
-                        {acc.quota?.plan_tier && <TierBadge tier={acc.quota.plan_tier} />}
-                        <span
-                          className={`badge ${needsRelogin ? 'badge-warn' : 'badge-danger'}`}
-                          title={acc.tos_reason || undefined}
-                        >
-                          {isTosBanned
-                            ? '服务条款受限'
-                            : isValidationRequired
-                              ? '需完成验证'
-                              : isAuthExpired
-                                ? '凭证过期'
-                                : isScopeOutdated
-                                  ? '缺 aicode 权限'
-                                  : '已停用 / 需重登'}
-                        </span>
-                        {freshness && (
-                          <span
-                            className={`badge ${freshness.fresh ? 'badge-ok' : 'badge-neutral'}`}
-                            title="Google 验证链接约 3-5 分钟失效；到期后点击复制或去验证会自动实时续签最新链接"
-                          >
-                            {freshness.label}
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 10,
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <span style={{ fontWeight: 500, color: 'var(--text-secondary)' }}>
+                            {acc.email}
                           </span>
-                        )}
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        {hasActionLinkFlow && (
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            disabled={busyAction !== null || linkBusyKey !== null}
-                            onClick={() => handleAccountActionLink(acc, 'copy')}
-                            title={
-                              isValidationRequired
-                                ? '复制最新验证链接（超 3 分钟自动向 Google 实时续签后再复制）'
-                                : '复制官方申诉链接（若缺失则自动探活补全）'
-                            }
+                          {acc.quota?.plan_tier && <TierBadge tier={acc.quota.plan_tier} />}
+                          <span
+                            className={`badge ${needsRelogin || isUnsupportedLocation ? 'badge-warn' : 'badge-danger'}`}
+                            title={acc.tos_reason || undefined}
                           >
-                            {isCopied ? <Check size={12} /> : <Copy size={12} />}
-                            <span>
-                              {isCopying
-                                ? isValidationRequired
-                                  ? '续签中...'
-                                  : '获取中...'
-                                : isCopied
-                                  ? '已复制'
+                            {isTosBanned
+                              ? '服务条款受限'
+                              : isValidationRequired
+                                ? '需完成验证'
+                                : isUnsupportedLocation
+                                  ? '地区不支持'
+                                  : isAuthExpired
+                                    ? '凭证过期'
+                                    : isScopeOutdated
+                                      ? '缺 aicode 权限'
+                                      : '已停用 / 需重登'}
+                          </span>
+                          {freshness && (
+                            <span
+                              className={`badge ${freshness.fresh ? 'badge-ok' : 'badge-neutral'}`}
+                              title="Google 验证链接约 3-5 分钟失效；到期后点击复制或去验证会自动实时续签最新链接"
+                            >
+                              {freshness.label}
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          {isUnsupportedLocation && (
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={Boolean(proxyState?.loading)}
+                              onClick={() => void handleTestAccountProxy(acc)}
+                              title="仅检测当前账号代理出口 IP（零 Google 请求）"
+                            >
+                              {proxyState?.loading ? (
+                                <Loader2 size={12} className="spin" />
+                              ) : (
+                                <Wifi size={12} />
+                              )}
+                              <span>{proxyState?.loading ? '检测中...' : '检测出口 IP'}</span>
+                            </button>
+                          )}
+                          {hasActionLinkFlow && (
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={busyAction !== null || linkBusyKey !== null}
+                              onClick={() => handleAccountActionLink(acc, 'copy')}
+                              title={
+                                isUnsupportedLocation
+                                  ? '复制 Google 账号地区变更申请链接'
                                   : isValidationRequired
-                                    ? '复制验证链接'
-                                    : '复制申诉链接'}
-                            </span>
-                          </button>
-                        )}
-                        {hasActionLinkFlow && (
+                                    ? '复制最新验证链接（超 3 分钟自动向 Google 实时续签后再复制）'
+                                    : '复制官方申诉链接（若缺失则自动探活补全）'
+                              }
+                            >
+                              {isCopied ? <Check size={12} /> : <Copy size={12} />}
+                              <span>
+                                {isCopying
+                                  ? isValidationRequired
+                                    ? '续签中...'
+                                    : '获取中...'
+                                  : isCopied
+                                    ? '已复制'
+                                    : isUnsupportedLocation
+                                      ? '复制地区申请链接'
+                                      : isValidationRequired
+                                        ? '复制验证链接'
+                                        : '复制申诉链接'}
+                              </span>
+                            </button>
+                          )}
+                          {hasActionLinkFlow && (
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={busyAction !== null || linkBusyKey !== null}
+                              onClick={() => handleAccountActionLink(acc, 'open')}
+                              title={
+                                isUnsupportedLocation
+                                  ? '在浏览器打开 Google 账号地区变更申请页'
+                                  : isValidationRequired
+                                    ? '在浏览器打开验证页（链接过期时自动先续签再打开）'
+                                    : '在浏览器打开官方申诉页'
+                              }
+                            >
+                              <ExternalLink size={12} />
+                              <span>
+                                {isOpening
+                                  ? '续签中...'
+                                  : isUnsupportedLocation
+                                    ? '打开地区申请'
+                                    : isValidationRequired
+                                      ? '去验证'
+                                      : '官方申诉'}
+                              </span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="btn btn-sm"
                             disabled={busyAction !== null || linkBusyKey !== null}
-                            onClick={() => handleAccountActionLink(acc, 'open')}
-                            title={
-                              isValidationRequired
-                                ? '在浏览器打开验证页（链接过期时自动先续签再打开）'
-                                : '在浏览器打开官方申诉页'
-                            }
+                            onClick={() => onRecheckAccount(acc.email)}
+                            title="仅对当前单个账号执行只读检测，不影响其他账号"
                           >
-                            <ExternalLink size={12} />
-                            <span>
-                              {isOpening
-                                ? '续签中...'
-                                : isValidationRequired
-                                  ? '去验证'
-                                  : '官方申诉'}
-                            </span>
+                            <RefreshCw size={12} className={isRechecking ? 'spin' : undefined} />
+                            <span>{isRechecking ? '检测中...' : '重新检测'}</span>
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          disabled={busyAction !== null || linkBusyKey !== null}
-                          onClick={() => onRecheckAccount(acc.email)}
-                          title="立即发送 1-token 真实探活复核账号状态，验证通过后自动恢复可用"
-                        >
-                          <RefreshCw size={12} />
-                          <span>{isRechecking ? '检测中...' : '重新检测'}</span>
-                        </button>
-                        {needsRelogin && (
+                          {needsRelogin && (
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={busyAction !== null || linkBusyKey !== null}
+                              onClick={onOAuthLogin}
+                              title={
+                                isScopeOutdated
+                                  ? '当前 Token 缺少 aicode 权限，切入新版客户端会自动退登，点击重新走 Google OAuth 登录补齐'
+                                  : '凭证已失效或停用，点击重新走 Google OAuth 登录以恢复该账号'
+                              }
+                            >
+                              <KeyRound size={12} />
+                              <span>重新登录</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="btn btn-sm"
-                            disabled={busyAction !== null || linkBusyKey !== null}
-                            onClick={onOAuthLogin}
-                            title={
-                              isScopeOutdated
-                                ? '当前 Token 缺少 aicode 权限，切入新版客户端会自动退登，点击重新走 Google OAuth 登录补齐'
-                                : '凭证已失效或停用，点击重新走 Google OAuth 登录以恢复该账号'
-                            }
+                            onClick={() => setJsonModalTarget({ open: true, email: acc.email })}
+                            title="查看、复制或下载此账号 JSON"
                           >
-                            <KeyRound size={12} />
-                            <span>重新登录</span>
+                            <Braces size={12} />
+                            <span>JSON</span>
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          onClick={() => setJsonModalTarget({ open: true, email: acc.email })}
-                          title="查看、复制或下载此账号 JSON"
-                        >
-                          <Braces size={12} />
-                          <span>JSON</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-danger"
-                          onClick={() => setConfirmRemoveAccount(acc)}
-                          title="永久移除此账号"
-                        >
-                          <Trash2 size={12} />
-                        </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger"
+                            onClick={() => setConfirmRemoveAccount(acc)}
+                            title="永久移除此账号"
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
                       </div>
+                      {isUnsupportedLocation && (
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                            flexWrap: 'wrap',
+                            fontSize: 11.5,
+                            color: 'var(--text-secondary)',
+                            paddingTop: 4,
+                            borderTop: '1px solid var(--border-subtle)',
+                          }}
+                        >
+                          <span>账号关联地区不受支持，非代理问题时需提交地区变更申请</span>
+                          {proxyState?.result && (
+                            <span
+                              className={`badge ${proxyState.result.ok ? 'badge-ok' : 'badge-danger'}`}
+                              style={{ maxWidth: '100%', whiteSpace: 'normal', wordBreak: 'break-all' }}
+                            >
+                              {proxyState.result.ok
+                                ? formatProxyEgressSummary(proxyState.result)
+                                : proxyState.result.error || '出口 IP 检测失败'}
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -2399,7 +2699,41 @@ export function WorkspacePage({
           onOAuthLogin={onOAuthLogin}
           onMigrateLegacy={onMigrateLegacy}
           onImported={onAccountsImported}
+          onRecheckAccount={onRecheckAccount}
+          onNotify={onNotify}
+          onRefreshDashboard={onRefreshDashboard}
           onClose={() => setShowAddModal(false)}
+        />
+      )}
+
+      {/* Restricted Account Launch/Switch Guard Modal */}
+      {restrictedGuard && (
+        <RestrictedAccountModal
+          account={restrictedGuard.account}
+          action={restrictedGuard.action}
+          slotId={restrictedGuard.slotId}
+          reasonOverride={restrictedGuard.reasonOverride}
+          onRecheck={onRecheckAccount}
+          onOAuthLogin={() => {
+            setRestrictedGuard(null);
+            onOAuthLogin();
+          }}
+          onForceProceed={() => {
+            const target = restrictedGuard;
+            setRestrictedGuard(null);
+            if (target.action === 'launch') {
+              void triggerLaunchSlot(target.account.email, true);
+            } else {
+              triggerSwitchSlot(
+                target.slotId || 'primary',
+                target.account.email,
+                target.restart ?? true,
+                true,
+              );
+            }
+          }}
+          onClose={() => setRestrictedGuard(null)}
+          onNotify={onNotify}
         />
       )}
 

@@ -333,7 +333,8 @@ pub async fn login_google_account_via_browser() -> Result<AccountRecord, String>
         added_at: Utc::now().timestamp(),
     };
     crate::google_api::apply_aicode_scope_status(&mut rec, has_aicode_scope);
-    let _ = crate::google_api::fetch_account_quota(&http, &mut rec).await;
+    // Force fresh loadCodeAssist metadata check and preserve resolved ineligibleTiers / TOS status verbatim.
+    let _ = crate::google_api::fetch_account_quota_with_options(&http, &mut rec, true).await;
     Ok(rec)
 }
 
@@ -486,7 +487,8 @@ pub async fn complete_oauth_from_callback_url(input: &str) -> Result<AccountReco
         added_at: Utc::now().timestamp(),
     };
     crate::google_api::apply_aicode_scope_status(&mut rec, has_aicode_scope);
-    let _ = crate::google_api::fetch_account_quota(&client, &mut rec).await;
+    // Force fresh loadCodeAssist metadata check and preserve resolved ineligibleTiers / TOS status verbatim.
+    let _ = crate::google_api::fetch_account_quota_with_options(&client, &mut rec, true).await;
     Ok(rec)
 }
 
@@ -713,7 +715,8 @@ pub async fn verify_refresh_token_and_build_record(
         added_at: Utc::now().timestamp(),
     };
     crate::google_api::apply_aicode_scope_status(&mut rec, refreshed.has_aicode_scope);
-    let _ = crate::google_api::fetch_account_quota(client, &mut rec).await;
+    // Force fresh loadCodeAssist metadata check and preserve resolved ineligibleTiers / TOS status verbatim.
+    let _ = crate::google_api::fetch_account_quota_with_options(client, &mut rec, true).await;
     Ok(rec)
 }
 

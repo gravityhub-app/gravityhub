@@ -286,7 +286,7 @@ async fn api_switch_account(
         );
     };
 
-    if !acc.is_schedulable() {
+    if !acc.is_schedulable() || acc.tos_status.eq_ignore_ascii_case("unsupported_location") {
         let detail = acc
             .tos_reason
             .as_deref()
@@ -540,6 +540,7 @@ async fn api_launch_slot(
             Json(json!({ "ok": false, "code": "E_BAD_REQUEST", "error": "缺少 email 参数" })),
         );
     }
+    let force = body.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
     let exe_override = state.settings.lock().await.antigravity_path_override.clone();
     let Some(mut acc) = ({
         let guard = state.vault.lock().await;
@@ -555,19 +556,13 @@ async fn api_launch_slot(
         );
     };
 
-    if !acc.is_schedulable() {
-        let detail = acc
-            .tos_reason
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(|r| format!("：{r}"))
-            .unwrap_or_default();
+    if let Err(err) = instances::check_launch_restriction(&acc, force) {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "ok": false,
                 "code": "E_ACCOUNT_BLOCKED",
-                "error": format!("账号 {email} 当前状态异常（{}），禁止拉起副窗{detail}", acc.tos_status),
+                "error": err,
             })),
         );
     }

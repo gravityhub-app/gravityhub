@@ -311,6 +311,176 @@ mod win_proc {
             ok != 0 && code == 259
         }
     }
+
+    struct EnumHwndCtx {
+        target_pid: u32,
+        best_titled: windows_sys::Win32::Foundation::HWND,
+        best_unowned: windows_sys::Win32::Foundation::HWND,
+        best_visible: windows_sys::Win32::Foundation::HWND,
+    }
+
+    unsafe fn record_candidate_hwnd(ctx: &mut EnumHwndCtx, hwnd: windows_sys::Win32::Foundation::HWND) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindow, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, GW_OWNER,
+        };
+        let mut wpid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut wpid);
+        if wpid != ctx.target_pid {
+            return;
+        }
+        if IsWindowVisible(hwnd) == 0 {
+            return;
+        }
+        if ctx.best_visible.is_null() {
+            ctx.best_visible = hwnd;
+        }
+        let owner = GetWindow(hwnd, GW_OWNER);
+        if owner.is_null() {
+            if ctx.best_unowned.is_null() {
+                ctx.best_unowned = hwnd;
+            }
+            if ctx.best_titled.is_null() && GetWindowTextLengthW(hwnd) > 0 {
+                ctx.best_titled = hwnd;
+            }
+        }
+    }
+
+    unsafe extern "system" fn enum_hwnd_proc(
+        hwnd: windows_sys::Win32::Foundation::HWND,
+        lparam: windows_sys::Win32::Foundation::LPARAM,
+    ) -> windows_sys::Win32::Foundation::BOOL {
+        let ctx = &mut *(lparam as *mut EnumHwndCtx);
+        record_candidate_hwnd(ctx, hwnd);
+        1
+    }
+
+    fn find_main_hwnd_for_pid(target_pid: u32) -> Option<windows_sys::Win32::Foundation::HWND> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetTopWindow, GetWindow, GW_HWNDNEXT,
+        };
+        if target_pid == 0 {
+            return None;
+        }
+        let mut ctx = EnumHwndCtx {
+            target_pid,
+            best_titled: std::ptr::null_mut(),
+            best_unowned: std::ptr::null_mut(),
+            best_visible: std::ptr::null_mut(),
+        };
+        unsafe {
+            EnumWindows(
+                Some(enum_hwnd_proc),
+                (&mut ctx as *mut EnumHwndCtx) as windows_sys::Win32::Foundation::LPARAM,
+            );
+            // Fallback walk via GetTopWindow + GetWindow(GW_HWNDNEXT) if EnumWindows returned nothing
+            if ctx.best_titled.is_null()
+                && ctx.best_unowned.is_null()
+                && ctx.best_visible.is_null()
+            {
+                let mut cur = GetTopWindow(std::ptr::null_mut());
+                let mut guard = 0usize;
+                while !cur.is_null() && guard < 4096 {
+                    record_candidate_hwnd(&mut ctx, cur);
+                    if !ctx.best_titled.is_null() {
+                        break;
+                    }
+                    cur = GetWindow(cur, GW_HWNDNEXT);
+                    guard += 1;
+                }
+            }
+        }
+        let chosen = if !ctx.best_titled.is_null() {
+            ctx.best_titled
+        } else if !ctx.best_unowned.is_null() {
+            ctx.best_unowned
+        } else {
+            ctx.best_visible
+        };
+        if chosen.is_null() {
+            None
+        } else {
+            Some(chosen)
+        }
+    }
+
+    fn restore_and_focus_hwnd(hwnd: windows_sys::Win32::Foundation::HWND) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        };
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            SetForegroundWindow(hwnd);
+        }
+    }
+
+    pub fn focus_window_by_pid_native(pid: u32) -> Result<(), String> {
+        let hwnd = find_main_hwnd_for_pid(pid)
+            .ok_or_else(|| format!("未找到进程 PID {pid} 的可见 Antigravity 窗口句柄"))?;
+        restore_and_focus_hwnd(hwnd);
+        Ok(())
+    }
+
+    fn make_key_input(vk: u16, key_up: bool) -> windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+        };
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: if key_up { KEYEVENTF_KEYUP } else { 0 },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    }
+
+    pub fn send_ctrl_shift_n_windows(pid: u32) -> Result<(), String> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, VK_CONTROL, VK_N, VK_SHIFT,
+        };
+        let hwnd = find_main_hwnd_for_pid(pid)
+            .ok_or_else(|| format!("未找到进程 PID {pid} 的可见 Antigravity 窗口句柄"))?;
+        restore_and_focus_hwnd(hwnd);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+
+        let downs = [
+            make_key_input(VK_CONTROL, false),
+            make_key_input(VK_SHIFT, false),
+            make_key_input(VK_N, false),
+        ];
+        let ups = [
+            make_key_input(VK_N, true),
+            make_key_input(VK_SHIFT, true),
+            make_key_input(VK_CONTROL, true),
+        ];
+        let cb_size = size_of::<INPUT>() as i32;
+        let sent_down = unsafe { SendInput(downs.len() as u32, downs.as_ptr(), cb_size) };
+        if sent_down != downs.len() as u32 {
+            // Release modifiers defensively so Ctrl/Shift never stay stuck down.
+            unsafe {
+                let _ = SendInput(ups.len() as u32, ups.as_ptr(), cb_size);
+            }
+            return Err(format!(
+                "发送 Ctrl+Shift+N 按下事件失败 (PID {pid}，发送 {sent_down}/{})",
+                downs.len()
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let sent_up = unsafe { SendInput(ups.len() as u32, ups.as_ptr(), cb_size) };
+        if sent_up != ups.len() as u32 {
+            return Err(format!(
+                "发送 Ctrl+Shift+N 抬起事件失败 (PID {pid}，发送 {sent_up}/{})",
+                ups.len()
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// On-demand TCP listening port lookup for legacy `--csrf_token` language_server processes only.
@@ -2855,21 +3025,150 @@ pub fn sync_primary_layout_all() -> Result<String, String> {
     ))
 }
 
-/// Open an additional native window (`--new-window`) sharing the EXACT same account, HOME,
+/// Check whether an account is restricted before launching a desktop window.
+/// Returns `Err("ACCOUNT_RESTRICTED:<status>: <reason>")` when `!force` and `acc.tos_status`
+/// is a known restricted state.
+pub fn check_launch_restriction(acc: &AccountRecord, force: bool) -> Result<(), String> {
+    if force {
+        return Ok(());
+    }
+    let status = acc.tos_status.trim().to_ascii_lowercase();
+    let default_reason = match status.as_str() {
+        "validation_required" => "需要完成 Google 账号身份验证",
+        "unsupported_location" => {
+            "Google 账号关联地区不受支持 (UNSUPPORTED_LOCATION)，请检测当前出口 IP 或申请更改账号关联地区"
+        }
+        "tos_violation" => "账号触发服务条款风控 (TOS_VIOLATION)",
+        "suspended" => "账号已被暂停或封禁 (SUSPENDED)",
+        "scope_outdated" => "OAuth 授权范围已过期，请重新登录",
+        "auth_expired" => "OAuth 授权已失效，请重新登录",
+        _ => return Ok(()),
+    };
+    let reason = acc
+        .tos_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_reason);
+    Err(format!("ACCOUNT_RESTRICTED:{status}: {reason}"))
+}
+
+/// Format an OAuth login/callback result message, explicitly warning when the imported
+/// account has a restricted `tos_status`.
+pub fn format_restricted_oauth_message(prefix: &str, rec: &AccountRecord) -> String {
+    match check_launch_restriction(rec, false) {
+        Ok(()) => format!("{prefix} {}", rec.email),
+        Err(err) => {
+            let detail = err
+                .strip_prefix("ACCOUNT_RESTRICTED:")
+                .unwrap_or(err.as_str());
+            if let Some(url) = rec
+                .appeal_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                format!(
+                    "已保存账号 {}，但当前受限（{detail}）。请先处理后再打开窗口：{url}",
+                    rec.email
+                )
+            } else {
+                format!(
+                    "已保存账号 {}，但当前受限（{detail}）。请先处理后再打开窗口。",
+                    rec.email
+                )
+            }
+        }
+    }
+}
+
+/// Open an additional native window sharing the EXACT same account, HOME,
 /// device identity, and conversation store (safe same-account multi-window for local + SSH remote work).
+///
+/// Antigravity 2.43.1+ uses Electron `requestSingleInstanceLock()`, whose `second-instance` handler
+/// ignores `--new-window` and merely focuses the existing window. When `target_slot` already has a
+/// running PID, send native `Ctrl+Shift+N` (Windows) or trigger `File -> New Window` (macOS).
 pub fn open_same_account_window(
     slot_id: &str,
     exe_override: Option<&str>,
     proxy_url: Option<&str>,
 ) -> Result<String, String> {
-    let target_slot = slot_id.trim().to_lowercase();
+    let raw_slot = slot_id.trim().to_lowercase();
+    let target_slot = if raw_slot.is_empty() {
+        "primary".to_string()
+    } else {
+        raw_slot
+    };
+
+    let running = discover_antigravity_windows();
+    if let Some(&(pid, _)) = running.get(&target_slot) {
+        if pid > 0 {
+            #[cfg(target_os = "windows")]
+            {
+                win_proc::send_ctrl_shift_n_windows(pid)?;
+                return if target_slot == "primary" {
+                    Ok(format!(
+                        "已通过 Ctrl+Shift+N 为主账号窗口 (PID {pid}) 打开同号新窗口（共用同一身份与会话列表）"
+                    ))
+                } else {
+                    Ok(format!(
+                        "已通过 Ctrl+Shift+N 为槽位 {target_slot} (PID {pid}) 打开同号新窗口（共用同一身份与会话列表）"
+                    ))
+                };
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let menu_script = format!(
+                    "tell application \"System Events\" to tell (first process whose unix id is {pid})\n\
+                       set frontmost to true\n\
+                       delay 0.12\n\
+                       click menu item \"New Window\" of menu 1 of menu bar item \"File\" of menu bar 1\n\
+                     end tell"
+                );
+                let menu_ok = Command::new("osascript")
+                    .args(["-e", &menu_script])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if !menu_ok {
+                    let key_script = format!(
+                        "tell application \"System Events\" to tell (first process whose unix id is {pid})\n\
+                           set frontmost to true\n\
+                           delay 0.12\n\
+                           keystroke \"n\" using {{command down, shift down}}\n\
+                         end tell"
+                    );
+                    let out = Command::new("osascript")
+                        .args(["-e", &key_script])
+                        .output()
+                        .map_err(|e| format!("执行 macOS AppleScript 打开同号窗口失败: {e}"))?;
+                    if !out.status.success() {
+                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        return Err(format!(
+                            "通过菜单 File -> New Window 与 Cmd+Shift+N 打开槽位 {target_slot} (PID {pid}) 新窗口均失败: {stderr}"
+                        ));
+                    }
+                }
+                return if target_slot == "primary" {
+                    Ok(format!(
+                        "已为主账号窗口 (PID {pid}) 打开同号新窗口（共用同一身份与会话列表）"
+                    ))
+                } else {
+                    Ok(format!(
+                        "已为槽位 {target_slot} (PID {pid}) 打开同号新窗口（共用同一身份与会话列表）"
+                    ))
+                };
+            }
+        }
+    }
+
     let exe = exe_override
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
         .or_else(paths::detect_antigravity_exe)
         .ok_or_else(|| "未检测到 Antigravity 客户端，请在设置中指定可执行文件路径".to_string())?;
 
-    if target_slot.is_empty() || target_slot == "primary" {
+    if target_slot == "primary" {
         #[cfg(target_os = "windows")]
         {
             const DETACHED_PROCESS: u32 = 0x00000008;
@@ -3040,28 +3339,7 @@ pub async fn launch_new_slot(
 
 #[cfg(target_os = "windows")]
 pub fn focus_window_by_pid(pid: u32) -> Result<(), String> {
-    let ps = format!(
-        r#"
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public class WinFocus {{
-  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
-  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-}}
-"@
-$p = Get-Process -Id {pid} -ErrorAction SilentlyContinue
-if ($p -and $p.MainWindowHandle -ne 0) {{
-  [WinFocus]::ShowWindow($p.MainWindowHandle, 9) | Out-Null
-  [WinFocus]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
-}}
-"#
-    );
-    let _ = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    Ok(())
+    win_proc::focus_window_by_pid_native(pid)
 }
 
 #[cfg(target_os = "macos")]
@@ -4338,5 +4616,94 @@ mod tests {
         assert!(blob_str.contains(&got_tid));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn make_test_account(status: &str, reason: Option<&str>, appeal_url: Option<&str>) -> AccountRecord {
+        AccountRecord {
+            email: "tester@example.com".to_string(),
+            refresh_token: "1//fake".to_string(),
+            access_token: None,
+            id_token: None,
+            expiry: None,
+            has_aicode_scope: Some(true),
+            project_id: None,
+            label: None,
+            source: "manual".to_string(),
+            disabled: false,
+            tos_status: status.to_string(),
+            tos_reason: reason.map(|s| s.to_string()),
+            appeal_url: appeal_url.map(|s| s.to_string()),
+            tos_checked_at: None,
+            quota: None,
+            totp_secret: None,
+            backup_codes: None,
+            proxy_url: None,
+            added_at: 0,
+        }
+    }
+
+    #[test]
+    fn check_launch_restriction_blocks_all_restricted_statuses_unless_forced() {
+        let cases = [
+            ("validation_required", Some("请验证身份")),
+            ("unsupported_location", None),
+            ("tos_violation", Some("violated terms")),
+            ("suspended", None),
+            ("scope_outdated", None),
+            ("auth_expired", Some("token revoked")),
+        ];
+        for (status, reason) in cases {
+            let acc = make_test_account(status, reason, None);
+            let err = check_launch_restriction(&acc, false)
+                .expect_err(&format!("{status} should be blocked when force=false"));
+            assert!(
+                err.starts_with(&format!("ACCOUNT_RESTRICTED:{status}: ")),
+                "unexpected error prefix for {status}: {err}"
+            );
+            if let Some(r) = reason {
+                assert!(err.contains(r), "expected reason '{r}' in '{err}'");
+            }
+            assert!(
+                check_launch_restriction(&acc, true).is_ok(),
+                "{status} should pass when force=true"
+            );
+        }
+
+        let upper = make_test_account(" UNSUPPORTED_LOCATION ", Some(""), None);
+        let err = check_launch_restriction(&upper, false).unwrap_err();
+        assert!(err.starts_with("ACCOUNT_RESTRICTED:unsupported_location: "));
+        assert!(err.contains("UNSUPPORTED_LOCATION"));
+
+        for allowed in ["ok", "unknown", ""] {
+            let acc = make_test_account(allowed, None, None);
+            assert!(
+                check_launch_restriction(&acc, false).is_ok(),
+                "status '{allowed}' should be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn format_restricted_oauth_message_surfaces_restriction_and_url() {
+        let ok_acc = make_test_account("ok", None, None);
+        assert_eq!(
+            format_restricted_oauth_message("已保存账号", &ok_acc),
+            "已保存账号 tester@example.com"
+        );
+
+        let loc_acc = make_test_account(
+            "unsupported_location",
+            Some("地区不受支持"),
+            Some("https://policies.google.com/country-association-form"),
+        );
+        let msg = format_restricted_oauth_message("已保存账号", &loc_acc);
+        assert!(msg.contains("unsupported_location"));
+        assert!(msg.contains("地区不受支持"));
+        assert!(msg.contains("https://policies.google.com/country-association-form"));
+
+        let val_acc = make_test_account("validation_required", None, None);
+        let msg = format_restricted_oauth_message("已保存账号", &val_acc);
+        assert!(msg.contains("validation_required"));
+        assert!(msg.contains("需要完成 Google 账号身份验证"));
     }
 }

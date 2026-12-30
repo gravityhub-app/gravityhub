@@ -408,6 +408,20 @@ function buildPreviewSnapshot(): DashboardSnapshot {
         sort_score: -1000,
       },
       {
+        email: 'region.blocked@example.dev',
+        label: '地区受限',
+        source: 'local',
+        disabled: false,
+        tos_status: 'unsupported_location',
+        tos_reason: 'Google 账号关联地区不受支持 (UNSUPPORTED_LOCATION)，请检测当前出口 IP 或申请更改账号关联地区',
+        appeal_url: 'https://policies.google.com/country-association-form',
+        tos_checked_at: now - 150,
+        quota: null,
+        added_at: now - 86400 * 8,
+        active_in_slots: [],
+        sort_score: -1000,
+      },
+      {
         email: 'expired.oauth@example.dev',
         label: '需重登',
         source: 'local',
@@ -452,7 +466,7 @@ function buildPreviewSnapshot(): DashboardSnapshot {
       next_trigger_at: now + 780,
       next_target_email: 'sam.wu@example.dev',
     },
-    app_version: '0.4.4',
+    app_version: '0.4.5',
     update_status: buildPreviewUpdateStatus(),
     agy_cli: {
       installed: true,
@@ -515,7 +529,7 @@ function buildPreviewUpdateStatus(): UpdateStatus {
   const now = Math.floor(Date.now() / 1000);
   if (mode === 'available') {
     return {
-      current_version: '0.4.4',
+      current_version: '0.4.5',
       platform_key: 'windows-x86_64',
       state: 'available',
       has_update: true,
@@ -540,13 +554,13 @@ function buildPreviewUpdateStatus(): UpdateStatus {
     };
   }
   return {
-    current_version: '0.4.4',
+    current_version: '0.4.5',
     platform_key: 'windows-x86_64',
     state: 'up_to_date',
     has_update: false,
-    latest_version: '0.4.4',
-    published_at: '2026-12-23',
-    release_title: 'GravityHub v0.4.4',
+    latest_version: '0.4.5',
+    published_at: '2026-12-30',
+    release_title: 'GravityHub v0.4.5',
     release_notes: PREVIEW_CHANGELOG[0].notes,
     current_notes: PREVIEW_CHANGELOG,
     download_url: null,
@@ -556,7 +570,7 @@ function buildPreviewUpdateStatus(): UpdateStatus {
     total_bytes: 0,
     progress_pct: 0,
     last_checked_at: now - 60,
-    message: '当前已是最新版本 v0.4.4',
+    message: '当前已是最新版本 v0.4.5',
     error: null,
   };
 }
@@ -1196,6 +1210,7 @@ export const api = {
             (a.tos_status !== 'tos_violation' &&
               a.tos_status !== 'suspended' &&
               a.tos_status !== 'validation_required' &&
+              a.tos_status !== 'unsupported_location' &&
               a.tos_status !== 'auth_expired' &&
               a.tos_status !== 'scope_outdated' &&
               !a.disabled),
@@ -1327,6 +1342,20 @@ export const api = {
       const now = Math.floor(Date.now() / 1000);
       const isAppeal =
         target?.tos_status === 'tos_violation' || target?.tos_status === 'suspended';
+      const isUnsupportedLocation = target?.tos_status === 'unsupported_location';
+      if (isUnsupportedLocation) {
+        return {
+          email: target?.email || email,
+          plan_tier: target?.quota?.plan_tier || 'PRO',
+          tos_status: 'unsupported_location',
+          kind: 'appeal',
+          url: target?.appeal_url || 'https://policies.google.com/country-association-form',
+          refreshed: false,
+          checked_at: now,
+          ttl_secs: 0,
+          message: `已获取 ${email} 的地区变更申请链接`,
+        };
+      }
       if (isAppeal) {
         return {
           email: target?.email || email,
@@ -1457,9 +1486,27 @@ export const api = {
     }
     return invoke<string>('set_agy_shared_server_env', { enabled });
   },
-  async launchSlot(email: string): Promise<string> {
-    if (!isTauriRuntime()) return `预览模式：已启动专属隔离副窗 (${email})`;
-    return invoke<string>('launch_slot_window', { email });
+  async launchSlot(email: string, force = false): Promise<string> {
+    if (isTauriRuntime()) {
+      return invoke<string>('launch_slot_window', { email, force });
+    }
+    try {
+      const resp = await gatewayHttpRequest<{ ok?: boolean; message?: string; error?: string }>(
+        '/api/agy/launch',
+        {
+          method: 'POST',
+          body: JSON.stringify({ email, force }),
+        },
+        10000,
+      );
+      if (resp?.error) throw new Error(resp.error);
+      return resp?.message || `已启动专属隔离副窗 (${email})`;
+    } catch (err) {
+      if (err instanceof GatewayOfflineError) {
+        return `预览模式：已启动专属隔离副窗 (${email})${force ? '（强制启动）' : ''}`;
+      }
+      throw err;
+    }
   },
   async openSameAccountWindow(slotId: string): Promise<string> {
     if (!isTauriRuntime()) return `预览模式：已为 ${slotId} 新开同号窗口`;
