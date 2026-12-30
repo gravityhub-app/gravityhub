@@ -2,12 +2,16 @@
 
 All notable changes to GravityHub will be documented in this file.
 
-## [0.4.5] - 2026-12-30
+## [0.4.6] - 2026-12-30
 
 ### Fixed & Improved
 - **Native Same-Account Multi-Window (`Ctrl+Shift+N` / `File -> New Window`)**: When a target slot already has an active running PID, `open_same_account_window` sends native Win32 `SendInput` `Ctrl+Shift+N` on Windows (zero PowerShell subprocess) and clicks `File -> New Window` via `osascript` on macOS (fallback `Cmd+Shift+N`) instead of spawning ignored `--new-window` flags under Electron `requestSingleInstanceLock()`.
 - **HTTP 200 `loadCodeAssist` `ineligibleTiers` Detection**: Accurately detects `VALIDATION_REQUIRED` (with `validationUrl`), `UNSUPPORTED_LOCATION` (even alongside `paidTier`), and `TOS`/`SUSPEND` returned inside HTTP 200 `loadCodeAssist` JSON bodies; preserves status/reason/URL across quota fetches, `probe_account_tos`, OAuth login, and pasted callback imports. Excluded `unsupported_location` from scheduling, polling, slow refreshes, and healthy pools, and stopped `recheck_single_account` from falsely reporting `ok`.
 - **Restricted Account Guard Modal & Built-In Exit-IP Check**: Intercepts launch/switch/OAuth import for restricted accounts with direct verification/country-association-form/appeal links, inline single-account exit-IP checking (`api.testAccountProxy`), single-account read-only recheck (`重新检测`), and optional force-launch action.
+
+## [0.4.5] - 2026-12-25
+
+### Fixed & Improved
 - **Fixed macOS Isolated Sub-Window "Continue with Google" Sign-In Prompt**: Injected `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` alongside `SSH_CONNECTION` in all isolated sub-window and CLI slot launch paths (`launch_new_slot`, `restart_slot_antigravity_app`, `open_same_account_window`, `prepare_cli_slot_in`). Newer Antigravity 2.40+ builds probe `probeDarwinKeychainUnlocked()` on macOS and ignore `SSH_CONNECTION` whenever the login keychain is unlocked; `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` unconditionally enforces slot-local file token loading on macOS, Windows, and Linux.
 - **Fixed `acc-*` Isolated Slot Daemon Discovery**: Updated `merge_hub_daemon_files` to scan both `acc-*` and legacy `slot-*` directories under `~/.antigravity_instances/` so live `language_server` email verification and active session counts work reliably on v0.4.0+ dedicated account slots.
 - **Primary Window Close with Confirmation Modal**: Added a close button with an explicit confirmation modal (including a busy-session warning when conversations are running) to the official Primary Window card in Workspace, terminating only the primary window and its own `language_server` without affecting sub-windows.

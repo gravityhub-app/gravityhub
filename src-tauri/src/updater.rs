@@ -36,14 +36,23 @@ pub fn current_platform_key() -> String {
 pub fn builtin_changelog() -> Vec<ReleaseChangelogEntry> {
     vec![
         ReleaseChangelogEntry {
-            version: "0.4.5".to_string(),
+            version: "0.4.6".to_string(),
             published_at: "2026-12-30".to_string(),
             title: "Native Same-Account Multi-Window, HTTP 200 ineligibleTiers Detection & Restricted Account Guard".to_string(),
             notes: vec![
                 "Fixed same-account multi-window opening on Antigravity 2.43+ (`open_same_account_window`): when the slot is already running, Windows sends native Win32 `SendInput` `Ctrl+Shift+N` (zero PowerShell subprocess) and macOS triggers `File -> New Window` via `osascript` (fallback `Cmd+Shift+N`) instead of ignored `--new-window` flags".to_string(),
                 "Parsed HTTP 200 `loadCodeAssist` `ineligibleTiers` (`VALIDATION_REQUIRED` with `validationUrl`, `UNSUPPORTED_LOCATION` even alongside `paidTier`, and `TOS`/`SUSPEND`) without dropping metadata on `fetch_account_quota`, `probe_account_tos`, or OAuth/callback imports; excluded `unsupported_location` from scheduling, polling, and healthy pools, and prevented `recheck_single_account` from falsely reporting recovered".to_string(),
                 "Added built-in single-account exit-IP check (`检测出口 IP`), renamed single-account recheck to `重新检测`, and added the Restricted Account Guard modal for launch/switch/OAuth import flows (with direct verification, country-association-form, appeal, and optional force-launch actions)".to_string(),
-                "Injected `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` alongside `SSH_CONNECTION` across all isolated desktop sub-window and CLI slot launch paths to fix macOS unlocked-Keychain sign-in prompts, discovered `acc-*` isolated slot `daemon/hub_*.json` descriptors, and enabled closing the official Primary Window directly with a confirmation modal".to_string(),
+            ],
+        },
+        ReleaseChangelogEntry {
+            version: "0.4.5".to_string(),
+            published_at: "2026-12-25".to_string(),
+            title: "Fix macOS Isolated Sub-Window Sign-In Prompt, acc-* Daemon Discovery & Primary Window Close".to_string(),
+            notes: vec![
+                "Injected `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` alongside `SSH_CONNECTION` across all isolated desktop sub-window (`launch_new_slot`, `restart_slot_antigravity_app`, `open_same_account_window`) and CLI slot launch paths, fixing the macOS unlocked-Keychain regression where Antigravity 2.40+ ignored `SSH_CONNECTION` and prompted `Continue with Google` on sub-windows".to_string(),
+                "Fixed `merge_hub_daemon_files` to discover `acc-*` isolated slot `daemon/hub_*.json` descriptors in addition to legacy `slot-*` directories so live account verification and active session tracking work accurately for dedicated account windows".to_string(),
+                "Enabled closing the official Antigravity primary window directly from the Workspace running-windows strip with a confirmation modal (highlighting active running sessions if busy) without affecting any isolated sub-windows".to_string(),
             ],
         },
         ReleaseChangelogEntry {
