@@ -2,6 +2,13 @@
 
 All notable changes to GravityHub will be documented in this file.
 
+## [0.4.7] - 2026-12-30
+
+### Fixed & Improved
+- **Fine-Grained `.gemini/config` & Theme Plugin Hardlink Isolation**: Stopped whole-directory linking of `.gemini/config`; safely detaches legacy Junctions/symlinks without touching targets (zero `remove_dir_all`), creates real `config/` and `plugins/` directories, materializes theme plugins (containing `themes/`) via real directories + hard links (with copy fallback across volumes), keeps non-theme plugins linked, and skips lock/backup/remote sync state files (`config.json.bak*`, `config.json.tmp`, `.remote_plugin_sync_state.lock`, `remote_plugin_sync_state.json*`).
+- **Per-Window Standalone `config.json`**: Copies `config.json` once from the primary home when absent and never links or overwrites it, eliminating cross-window settings bleed and write contention.
+- **One-Time Locale & Appearance Preference Inheritance**: Moved `hubSurfaceBackgroundColor` out of overwrite layout keys and introduced an insert-if-missing tier for 11 locale/appearance keys (`agy.locale`, `agy.i18n.autoLocaleBannerDismissed`, `theme-preset-light`, `theme-preset-dark`, `jetski.pluginThemePresetCache.v1`, `hubSurfaceBackgroundColor`, `jetski.fontSize`, `jetski.contrast`, `jetski.typeface`, `jetski.seasonalTouches.enabled`, `zoomLevel`). Rewrites `file:///` plugin theme cache URIs to the slot's home (case-insensitive Windows drive letters, `%3A`, `%20`, and macOS `/Users/...`) without clobbering customized slot choices.
+
 ## [0.4.6] - 2026-12-30
 
 ### Fixed & Improved

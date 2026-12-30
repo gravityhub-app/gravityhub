@@ -36,6 +36,16 @@ pub fn current_platform_key() -> String {
 pub fn builtin_changelog() -> Vec<ReleaseChangelogEntry> {
     vec![
         ReleaseChangelogEntry {
+            version: "0.4.7".to_string(),
+            published_at: "2026-12-30".to_string(),
+            title: "Theme Plugin Hardlink Isolation, Per-Window config.json & One-Time Locale/Appearance Inheritance".to_string(),
+            notes: vec![
+                "Isolated `.gemini/config` per slot instead of linking the entire directory: safely detached legacy junctions/symlinks without touching targets (zero `remove_dir_all`), created real `config/` and `plugins/` directories, materialized theme plugins (containing `themes/`) via real directories + hard links (copy fallback across volumes), and kept non-theme plugins and shared folders linked".to_string(),
+                "Isolated `config.json` per window (copied once when absent, never linked or overwritten) and skipped lock/backup/remote sync state files (`config.json.bak*`, `config.json.tmp`, `.remote_plugin_sync_state.lock`, `remote_plugin_sync_state.json*`) to eliminate cross-window lock contention and setting bleed".to_string(),
+                "Split `app_storage.json` sync into overwrite layout keys and insert-if-missing appearance/locale preference keys (`agy.locale`, `agy.i18n.autoLocaleBannerDismissed`, `theme-preset-light/dark`, `jetski.pluginThemePresetCache.v1`, `hubSurfaceBackgroundColor`, `jetski.fontSize`, `jetski.contrast`, `jetski.typeface`, `jetski.seasonalTouches.enabled`, `zoomLevel`), rewriting `file:///` plugin theme cache URIs to each slot home without overwriting customized slot preferences".to_string(),
+            ],
+        },
+        ReleaseChangelogEntry {
             version: "0.4.6".to_string(),
             published_at: "2026-12-30".to_string(),
             title: "Native Same-Account Multi-Window, HTTP 200 ineligibleTiers Detection & Restricted Account Guard".to_string(),

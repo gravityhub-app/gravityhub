@@ -2277,7 +2277,6 @@ const AGY_INIT_COPY_FILES: &[&str] = &[
     "mcp_config.json",
 ];
 
-const GEMINI_SHARED_DIRS: &[&str] = &["config"];
 const GEMINI_SHARED_FILES: &[&str] = &["GEMINI.md"];
 
 /// Generic user folders and developer tool config directories shared with isolated slot homes
@@ -2398,6 +2397,167 @@ fn link_shared_file(src: &Path, dst: &Path) {
             return;
         }
         let _ = std::fs::copy(src, dst);
+    }
+}
+
+#[cfg(test)]
+fn is_reparse_or_symlink(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    let ft = meta.file_type();
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        ft.is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        ft.is_symlink()
+    }
+}
+
+fn should_skip_gemini_config_entry(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "config.json"
+        || lower.starts_with("config.json.bak")
+        || lower == "config.json.tmp"
+        || lower == "plugins"
+        || lower == ".remote_plugin_sync_state.lock"
+        || lower == "remote_plugin_sync_state.json"
+        || lower.starts_with("remote_plugin_sync_state.json.")
+}
+
+fn is_same_or_unchanged_file(src_meta: &std::fs::Metadata, dst_meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if src_meta.dev() == dst_meta.dev() && src_meta.ino() == dst_meta.ino() {
+            return true;
+        }
+    }
+    src_meta.len() == dst_meta.len()
+        && src_meta.modified().ok().is_some()
+        && src_meta.modified().ok() == dst_meta.modified().ok()
+}
+
+fn materialize_file_with_hardlink(src: &Path, dst: &Path) -> Result<(), String> {
+    let _ = detach_reparse_point_if_link(dst)?;
+    let src_meta = std::fs::metadata(src)
+        .map_err(|e| format!("读取源文件元数据失败 {}: {e}", src.display()))?;
+    if let Ok(dst_meta) = std::fs::symlink_metadata(dst) {
+        if dst_meta.is_dir() {
+            return Err(format!("目标路径已是目录，跳过覆盖: {}", dst.display()));
+        }
+        if is_same_or_unchanged_file(&src_meta, &dst_meta) {
+            return Ok(());
+        }
+        // Unlink existing file first so fallback copy never writes through an old hard link.
+        std::fs::remove_file(dst)
+            .map_err(|e| format!("移除过期文件失败 {}: {e}", dst.display()))?;
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建父目录失败 {}: {e}", parent.display()))?;
+    }
+    if std::fs::hard_link(src, dst).is_ok() {
+        return Ok(());
+    }
+    std::fs::copy(src, dst)
+        .map(|_| ())
+        .map_err(|e| format!("复制文件失败 {} -> {}: {e}", src.display(), dst.display()))
+}
+
+/// Materialize `src` into a real directory tree at `dst`, preferring hard links for files
+/// (with copy fallback across volumes) so Antigravity plugin loaders never hit symlink errors.
+pub(crate) fn materialize_dir_with_hardlinks(src: &Path, dst: &Path) -> Result<(), String> {
+    let _ = detach_reparse_point_if_link(dst)?;
+    std::fs::create_dir_all(dst)
+        .map_err(|e| format!("创建真实插件目录失败 {}: {e}", dst.display()))?;
+    let entries = std::fs::read_dir(src)
+        .map_err(|e| format!("读取源插件目录失败 {}: {e}", src.display()))?;
+    for entry in entries.flatten() {
+        let src_entry = entry.path();
+        let dst_entry = dst.join(entry.file_name());
+        if src_entry.is_dir() {
+            materialize_dir_with_hardlinks(&src_entry, &dst_entry)?;
+        } else if src_entry.is_file() {
+            materialize_file_with_hardlink(&src_entry, &dst_entry)?;
+        }
+    }
+    Ok(())
+}
+
+/// Prepare `slot_gemini/config` with fine-grained isolation:
+/// - Real `config/` and `plugins/` dirs (migrating any legacy Junction/symlink safely).
+/// - Per-window standalone `config.json` (copied once on init, never linked or overwritten).
+/// - Theme plugins (containing `themes/`) materialized via real dirs + hard links.
+/// - Non-theme plugins and other config items remain linked for zero-duplication sharing.
+pub(crate) fn prepare_slot_gemini_config(real_home: &Path, slot_gemini: &Path) {
+    let src_config = real_home.join(".gemini").join("config");
+    if !src_config.is_dir() {
+        return;
+    }
+    let slot_config = slot_gemini.join("config");
+    if detach_reparse_point_if_link(&slot_config).is_err() {
+        return;
+    }
+    if std::fs::create_dir_all(&slot_config).is_err() {
+        return;
+    }
+
+    // Standalone per-window `config.json`: copy once when absent, never link or overwrite.
+    let src_cfg_json = src_config.join("config.json");
+    let dst_cfg_json = slot_config.join("config.json");
+    if detach_reparse_point_if_link(&dst_cfg_json).is_ok()
+        && src_cfg_json.is_file()
+        && dst_cfg_json.symlink_metadata().is_err()
+    {
+        let _ = std::fs::copy(&src_cfg_json, &dst_cfg_json);
+    }
+
+    // Fine-grained `plugins/`: materialize theme plugins with hard links; link non-theme plugins.
+    let src_plugins = src_config.join("plugins");
+    if src_plugins.is_dir() {
+        let slot_plugins = slot_config.join("plugins");
+        if detach_reparse_point_if_link(&slot_plugins).is_ok()
+            && std::fs::create_dir_all(&slot_plugins).is_ok()
+        {
+            if let Ok(entries) = std::fs::read_dir(&src_plugins) {
+                for entry in entries.flatten() {
+                    let src_entry = entry.path();
+                    let dst_entry = slot_plugins.join(entry.file_name());
+                    if src_entry.is_dir() {
+                        if src_entry.join("themes").is_dir() {
+                            let _ = materialize_dir_with_hardlinks(&src_entry, &dst_entry);
+                        } else {
+                            link_shared_dir(&src_entry, &dst_entry);
+                        }
+                    } else if src_entry.is_file() {
+                        link_shared_file(&src_entry, &dst_entry);
+                    }
+                }
+            }
+        }
+    }
+
+    // Link remaining non-lock/non-state entries inside `.gemini/config`.
+    if let Ok(entries) = std::fs::read_dir(&src_config) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let name = file_name.to_string_lossy();
+            if should_skip_gemini_config_entry(&name) {
+                continue;
+            }
+            let src_entry = entry.path();
+            let dst_entry = slot_config.join(&file_name);
+            if src_entry.is_dir() {
+                link_shared_dir(&src_entry, &dst_entry);
+            } else if src_entry.is_file() {
+                link_shared_file(&src_entry, &dst_entry);
+            }
+        }
     }
 }
 
@@ -2547,12 +2707,9 @@ pub(crate) fn prepare_slot_home_in(
         }
     }
 
-    // Share `.gemini` config subdirectory & global GEMINI.md instructions
-    for sub in GEMINI_SHARED_DIRS {
-        let src = real_home.join(".gemini").join(sub);
-        let dst = slot_gemini.join(sub);
-        link_shared_dir(&src, &dst);
-    }
+    // Fine-grained `.gemini/config` isolation (real config/plugins dirs, per-window config.json,
+    // hard-linked theme plugins) & shared global GEMINI.md instructions
+    prepare_slot_gemini_config(real_home, &slot_gemini);
     for fname in GEMINI_SHARED_FILES {
         let src = real_home.join(".gemini").join(fname);
         let dst = slot_gemini.join(fname);
@@ -2936,32 +3093,172 @@ fn is_whitelisted_layout_key(key: &str) -> bool {
             | "projectsGroupBy"
             | "pinned_conversations_order"
             | "new-convo-last-selected-project"
-            | "hubSurfaceBackgroundColor"
             | "browserSubagentWebviewUx"
             | "ide-install-wizard-shown"
     ) || key.starts_with("antigravity-multi-conversation-layout-")
 }
 
-/// Merge whitelisted UI/Side-pane layout keys (~30KB) from primary `app_storage.json` into a slot's
-/// `user-data/app_storage.json`, strictly excluding identity keys, 26MB `comments`, and browser history.
-pub fn sync_layout_to_slot(slot_id: &str) -> Result<usize, String> {
-    let Some(src_path) = primary_app_storage_path() else {
-        return Err("未找到主窗布局配置文件".to_string());
-    };
-    let raw = std::fs::read_to_string(&src_path).map_err(|e| format!("读取主窗布局失败: {e}"))?;
+/// Appearance & locale preference keys inherited ONCE when missing/null/empty in the target slot,
+/// then preserved independently so per-window themes and languages are never overwritten.
+fn is_init_only_appearance_key(key: &str) -> bool {
+    matches!(
+        key,
+        "agy.locale"
+            | "agy.i18n.autoLocaleBannerDismissed"
+            | "theme-preset-light"
+            | "theme-preset-dark"
+            | "jetski.pluginThemePresetCache.v1"
+            | "hubSurfaceBackgroundColor"
+            | "jetski.fontSize"
+            | "jetski.contrast"
+            | "jetski.typeface"
+            | "jetski.seasonalTouches.enabled"
+            | "zoomLevel"
+    )
+}
+
+fn is_missing_or_empty_value(val: Option<&Value>) -> bool {
+    match val {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.is_empty(),
+        Some(_) => false,
+    }
+}
+
+fn path_to_file_uri_prefix(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.starts_with('/') {
+        format!("file://{trimmed}/")
+    } else {
+        format!("file:///{trimmed}/")
+    }
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let mut sc = s.char_indices();
+    let mut pc = prefix.chars();
+    loop {
+        match (pc.next(), sc.next()) {
+            (None, Some((idx, _))) => return Some(&s[idx..]),
+            (None, None) => return Some(""),
+            (Some(_), None) => return None,
+            (Some(p), Some((_, c))) => {
+                if !p.eq_ignore_ascii_case(&c) {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+fn rewrite_file_uri_prefix_in_str(input: &str, src_prefix: &str, dst_prefix: &str) -> String {
+    let mut patterns: Vec<(String, String)> = vec![(src_prefix.to_string(), dst_prefix.to_string())];
+    let bytes = src_prefix.as_bytes();
+    if bytes.len() > 10 && src_prefix.starts_with("file:///") && bytes[9] == b':' {
+        patterns.push((
+            format!("file:///{}%3A{}", &src_prefix[8..9], &src_prefix[10..]),
+            dst_prefix.to_string(),
+        ));
+    }
+    if src_prefix.contains(' ') {
+        let encoded_src = src_prefix.replace(' ', "%20");
+        let encoded_dst = dst_prefix.replace(' ', "%20");
+        if bytes.len() > 10 && encoded_src.starts_with("file:///") && encoded_src.as_bytes()[9] == b':' {
+            patterns.push((
+                format!("file:///{}%3A{}", &encoded_src[8..9], &encoded_src[10..]),
+                encoded_dst.clone(),
+            ));
+        }
+        patterns.push((encoded_src, encoded_dst));
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let mut matched = None;
+        for (pat, rep) in &patterns {
+            if let Some(after) = strip_prefix_ignore_ascii_case(rest, pat) {
+                matched = Some((rep.as_str(), after));
+                break;
+            }
+        }
+        if let Some((rep, after)) = matched {
+            out.push_str(rep);
+            rest = after;
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
+}
+
+fn rewrite_plugin_uris_in_json(val: &mut Value, src_prefix: &str, dst_prefix: &str) {
+    match val {
+        Value::String(s) => {
+            *s = rewrite_file_uri_prefix_in_str(s, src_prefix, dst_prefix);
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                rewrite_plugin_uris_in_json(item, src_prefix, dst_prefix);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                rewrite_plugin_uris_in_json(v, src_prefix, dst_prefix);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_plugin_theme_cache_uris(val: &Value, real_home: &Path, slot_home: &Path) -> Value {
+    let src_prefix = path_to_file_uri_prefix(&real_home.join(".gemini").join("config").join("plugins"));
+    let dst_prefix = path_to_file_uri_prefix(&slot_home.join(".gemini").join("config").join("plugins"));
+    match val {
+        Value::String(s) => {
+            if let Ok(mut parsed) = serde_json::from_str::<Value>(s) {
+                rewrite_plugin_uris_in_json(&mut parsed, &src_prefix, &dst_prefix);
+                if let Ok(serialized) = serde_json::to_string(&parsed) {
+                    return Value::String(serialized);
+                }
+            }
+            Value::String(rewrite_file_uri_prefix_in_str(s, &src_prefix, &dst_prefix))
+        }
+        other => {
+            let mut cloned = other.clone();
+            rewrite_plugin_uris_in_json(&mut cloned, &src_prefix, &dst_prefix);
+            cloned
+        }
+    }
+}
+
+/// Core layout & appearance/locale sync between two `app_storage.json` files.
+/// Layout keys are overwritten; appearance/locale keys are insert-if-missing (never clobbering
+/// a slot's own choice), with `jetski.pluginThemePresetCache.v1` URIs rewritten to `slot_home`.
+pub(crate) fn sync_layout_between(
+    src_path: &Path,
+    dst_path: &Path,
+    real_home: &Path,
+    slot_home: &Path,
+) -> Result<usize, String> {
+    let raw = std::fs::read_to_string(src_path).map_err(|e| format!("读取主窗布局失败: {e}"))?;
     let src_val: Value = serde_json::from_str(&raw).map_err(|e| format!("解析主窗布局失败: {e}"))?;
     let Some(src_obj) = src_val.as_object() else {
         return Err("主窗布局格式无效".to_string());
     };
 
-    let dst_dir = paths::instances_root_dir().join(slot_id).join("user-data");
-    std::fs::create_dir_all(&dst_dir).map_err(|e| format!("创建目标布局目录失败: {e}"))?;
-    let dst_path = dst_dir.join("app_storage.json");
+    let dst_dir = dst_path
+        .parent()
+        .ok_or_else(|| format!("目标布局路径无效: {}", dst_path.display()))?;
+    std::fs::create_dir_all(dst_dir).map_err(|e| format!("创建目标布局目录失败: {e}"))?;
 
     let mut dst_map: serde_json::Map<String, Value> = if dst_path.exists() {
         let bak_path = dst_dir.join("app_storage.json.bak");
-        let _ = std::fs::copy(&dst_path, &bak_path);
-        std::fs::read_to_string(&dst_path)
+        let _ = std::fs::copy(dst_path, &bak_path);
+        std::fs::read_to_string(dst_path)
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .and_then(|v| v.as_object().cloned())
@@ -2975,6 +3272,17 @@ pub fn sync_layout_to_slot(slot_id: &str) -> Result<usize, String> {
         if is_whitelisted_layout_key(k) {
             dst_map.insert(k.clone(), v.clone());
             merged += 1;
+        } else if is_init_only_appearance_key(k)
+            && is_missing_or_empty_value(dst_map.get(k))
+            && !is_missing_or_empty_value(Some(v))
+        {
+            let next_val = if k == "jetski.pluginThemePresetCache.v1" {
+                rewrite_plugin_theme_cache_uris(v, real_home, slot_home)
+            } else {
+                v.clone()
+            };
+            dst_map.insert(k.clone(), next_val);
+            merged += 1;
         }
     }
 
@@ -2982,8 +3290,21 @@ pub fn sync_layout_to_slot(slot_id: &str) -> Result<usize, String> {
         .map_err(|e| format!("序列化目标布局失败: {e}"))?;
     let tmp = dst_dir.join("app_storage.json.tmp");
     std::fs::write(&tmp, out).map_err(|e| format!("写入临时布局失败: {e}"))?;
-    std::fs::rename(&tmp, &dst_path).map_err(|e| format!("落盘目标布局失败: {e}"))?;
+    std::fs::rename(&tmp, dst_path).map_err(|e| format!("落盘目标布局失败: {e}"))?;
     Ok(merged)
+}
+
+/// Merge whitelisted UI/Side-pane layout keys (~30KB) from primary `app_storage.json` into a slot's
+/// `user-data/app_storage.json`, strictly excluding identity keys, 26MB `comments`, and browser history.
+pub fn sync_layout_to_slot(slot_id: &str) -> Result<usize, String> {
+    let Some(src_path) = primary_app_storage_path() else {
+        return Err("未找到主窗布局配置文件".to_string());
+    };
+    let slot_root = paths::instances_root_dir().join(slot_id);
+    let dst_path = slot_root.join("user-data").join("app_storage.json");
+    let real_home = paths::real_home_dir();
+    let slot_home = slot_root.join("home");
+    sync_layout_between(&src_path, &dst_path, &real_home, &slot_home)
 }
 
 /// Sync primary UI & Side-pane layout to all slots.
@@ -4705,5 +5026,226 @@ mod tests {
         let msg = format_restricted_oauth_message("已保存账号", &val_acc);
         assert!(msg.contains("validation_required"));
         assert!(msg.contains("需要完成 Google 账号身份验证"));
+    }
+
+    #[test]
+    fn prepare_slot_gemini_config_migrates_legacy_link_and_isolates_config_json() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ghub_gemini_cfg_test_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let real_home = tmp.join("real_home");
+        let slot_gemini = tmp.join("slot-1").join("home").join(".gemini");
+        let src_cfg = real_home.join(".gemini").join("config");
+        let src_plugins = src_cfg.join("plugins");
+
+        // Build primary `.gemini/config` with config.json, backup/lock files, skills, theme plugin & non-theme plugin.
+        std::fs::create_dir_all(src_plugins.join("sakura-theme").join("themes")).unwrap();
+        std::fs::write(
+            src_plugins.join("sakura-theme").join("themes").join("sakura.json"),
+            r#"{"name":"Sakura"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            src_plugins.join("sakura-theme").join("plugin.json"),
+            r#"{"id":"sakura-theme"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(src_plugins.join("heavy-tool-plugin")).unwrap();
+        std::fs::write(
+            src_plugins.join("heavy-tool-plugin").join("index.js"),
+            "console.log('tool');",
+        )
+        .unwrap();
+        std::fs::write(src_plugins.join("plugins.lock"), "lock").unwrap();
+        std::fs::create_dir_all(src_cfg.join("skills").join("demo-skill")).unwrap();
+        std::fs::write(
+            src_cfg.join("skills").join("demo-skill").join("SKILL.md"),
+            "# demo",
+        )
+        .unwrap();
+        std::fs::write(src_cfg.join("config.json"), r#"{"theme":"primary"}"#).unwrap();
+        std::fs::write(src_cfg.join("config.json.bak.1"), "bak").unwrap();
+        std::fs::write(src_cfg.join(".remote_plugin_sync_state.lock"), "sync-lock").unwrap();
+        std::fs::write(src_cfg.join("remote_plugin_sync_state.json"), "{}").unwrap();
+
+        // Simulate legacy whole-directory Junction/symlink on `slot_gemini/config`.
+        let slot_cfg = slot_gemini.join("config");
+        link_shared_dir(&src_cfg, &slot_cfg);
+        assert!(is_reparse_or_symlink(&slot_cfg));
+
+        prepare_slot_gemini_config(&real_home, &slot_gemini);
+
+        // Primary data intact.
+        assert_eq!(
+            std::fs::read_to_string(src_cfg.join("config.json")).unwrap(),
+            r#"{"theme":"primary"}"#
+        );
+        assert!(src_plugins.join("sakura-theme").join("themes").join("sakura.json").is_file());
+
+        // Slot `config` and `plugins` are real directories (not links).
+        let slot_plugins = slot_cfg.join("plugins");
+        assert!(slot_cfg.is_dir() && !is_reparse_or_symlink(&slot_cfg));
+        assert!(slot_plugins.is_dir() && !is_reparse_or_symlink(&slot_plugins));
+
+        // Slot `config.json` is an independent real file.
+        let slot_cfg_json = slot_cfg.join("config.json");
+        assert!(slot_cfg_json.is_file() && !is_reparse_or_symlink(&slot_cfg_json));
+        assert_eq!(
+            std::fs::read_to_string(&slot_cfg_json).unwrap(),
+            r#"{"theme":"primary"}"#
+        );
+        std::fs::write(&slot_cfg_json, r#"{"theme":"slot-custom"}"#).unwrap();
+        std::fs::write(src_cfg.join("config.json"), r#"{"theme":"primary-updated"}"#).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&slot_cfg_json).unwrap(),
+            r#"{"theme":"slot-custom"}"#
+        );
+
+        // Theme plugin is materialized as real directories with files present.
+        let slot_sakura = slot_plugins.join("sakura-theme");
+        assert!(slot_sakura.is_dir() && !is_reparse_or_symlink(&slot_sakura));
+        assert!(slot_sakura.join("themes").is_dir() && !is_reparse_or_symlink(&slot_sakura.join("themes")));
+        assert_eq!(
+            std::fs::read_to_string(slot_sakura.join("themes").join("sakura.json")).unwrap(),
+            r#"{"name":"Sakura"}"#
+        );
+
+        // Non-theme plugin & `skills` remain linked.
+        let slot_heavy = slot_plugins.join("heavy-tool-plugin");
+        let slot_skills = slot_cfg.join("skills");
+        assert!(is_reparse_or_symlink(&slot_heavy));
+        assert!(is_reparse_or_symlink(&slot_skills));
+
+        // Lock / backup / sync state files are skipped.
+        assert!(slot_cfg.join("config.json.bak.1").symlink_metadata().is_err());
+        assert!(slot_cfg.join(".remote_plugin_sync_state.lock").symlink_metadata().is_err());
+        assert!(slot_cfg.join("remote_plugin_sync_state.json").symlink_metadata().is_err());
+
+        // Add a new theme plugin to primary and re-run: incrementally synced without clobbering slot config.json.
+        std::fs::create_dir_all(src_plugins.join("matcha-theme").join("themes")).unwrap();
+        std::fs::write(
+            src_plugins.join("matcha-theme").join("themes").join("matcha.json"),
+            r#"{"name":"Matcha"}"#,
+        )
+        .unwrap();
+        prepare_slot_gemini_config(&real_home, &slot_gemini);
+        assert!(slot_plugins.join("matcha-theme").is_dir());
+        assert!(!is_reparse_or_symlink(&slot_plugins.join("matcha-theme")));
+        assert_eq!(
+            std::fs::read_to_string(slot_plugins.join("matcha-theme").join("themes").join("matcha.json")).unwrap(),
+            r#"{"name":"Matcha"}"#
+        );
+        assert_eq!(
+            std::fs::read_to_string(&slot_cfg_json).unwrap(),
+            r#"{"theme":"slot-custom"}"#
+        );
+
+        // Clean up links safely before removing temp dir.
+        for link in [slot_heavy, slot_skills] {
+            let _ = detach_reparse_point_if_link(&link);
+        }
+        let _ = detach_reparse_point_if_link(&slot_plugins.join("plugins.lock"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sync_layout_between_inherits_locale_and_theme_once_without_overwriting_slot_choices() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ghub_layout_sync_test_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let real_home = tmp.join("real_home");
+        let slot_home = tmp.join("slot-1").join("home");
+        let src_path = tmp.join("primary_app_storage.json");
+        let dst_path = tmp.join("slot-1").join("user-data").join("app_storage.json");
+        std::fs::create_dir_all(&real_home).unwrap();
+        std::fs::create_dir_all(&slot_home).unwrap();
+
+        let src_plugin_uri = format!(
+            "{}sakura-theme/themes/bg.png",
+            path_to_file_uri_prefix(&real_home.join(".gemini").join("config").join("plugins"))
+        );
+        let expected_slot_uri = format!(
+            "{}sakura-theme/themes/bg.png",
+            path_to_file_uri_prefix(&slot_home.join(".gemini").join("config").join("plugins"))
+        );
+        let plugin_cache_str = json!({
+            "sakura": { "backgroundImage": src_plugin_uri }
+        })
+        .to_string();
+
+        // First sync into empty destination inherits layout + all locale/appearance keys and excludes identity keys.
+        let src_json = json!({
+            "sidebarWidth": 280,
+            "auxPaneWidth": 420,
+            "authToken": "must-not-sync",
+            "agy.locale": "zh-CN",
+            "agy.i18n.autoLocaleBannerDismissed": true,
+            "theme-preset-light": "Default Light",
+            "theme-preset-dark": "Midnight",
+            "jetski.pluginThemePresetCache.v1": plugin_cache_str,
+            "hubSurfaceBackgroundColor": "#FFFFFF",
+            "jetski.fontSize": 14,
+            "jetski.contrast": "normal",
+            "jetski.typeface": "Inter",
+            "jetski.seasonalTouches.enabled": false,
+            "zoomLevel": 1.0
+        });
+        std::fs::write(&src_path, serde_json::to_string(&src_json).unwrap()).unwrap();
+
+        let count1 = sync_layout_between(&src_path, &dst_path, &real_home, &slot_home).unwrap();
+        assert_eq!(count1, 13);
+        let dst1: Value = serde_json::from_str(&std::fs::read_to_string(&dst_path).unwrap()).unwrap();
+        assert!(dst1.get("authToken").is_none());
+        assert_eq!(dst1["sidebarWidth"], 280);
+        assert_eq!(dst1["agy.locale"], "zh-CN");
+        assert_eq!(dst1["agy.i18n.autoLocaleBannerDismissed"], true);
+        assert_eq!(dst1["theme-preset-light"], "Default Light");
+        assert_eq!(dst1["theme-preset-dark"], "Midnight");
+        assert_eq!(dst1["hubSurfaceBackgroundColor"], "#FFFFFF");
+        assert_eq!(dst1["jetski.fontSize"], 14);
+        assert_eq!(dst1["jetski.contrast"], "normal");
+        assert_eq!(dst1["jetski.typeface"], "Inter");
+        assert_eq!(dst1["jetski.seasonalTouches.enabled"], false);
+        assert_eq!(dst1["zoomLevel"], 1.0);
+        let got_cache = dst1["jetski.pluginThemePresetCache.v1"].as_str().unwrap();
+        assert!(
+            got_cache.contains(&expected_slot_uri),
+            "expected rewritten slot URI '{expected_slot_uri}' in '{got_cache}'"
+        );
+        assert!(!got_cache.contains(&src_plugin_uri));
+
+        // Slot customizes locale, light theme, and background color; also clears fontSize to null and contrast to "".
+        let mut dst_custom = dst1.as_object().unwrap().clone();
+        dst_custom.insert("agy.locale".to_string(), json!("en"));
+        dst_custom.insert("theme-preset-light".to_string(), json!("樱花和纸"));
+        dst_custom.insert("hubSurfaceBackgroundColor".to_string(), json!("#FFF0F5"));
+        dst_custom.insert("jetski.fontSize".to_string(), Value::Null);
+        dst_custom.insert("jetski.contrast".to_string(), json!(""));
+        std::fs::write(&dst_path, serde_json::to_string(&dst_custom).unwrap()).unwrap();
+
+        // Primary updates layout + tries to push different locale/theme/background.
+        let mut src_updated = src_json.as_object().unwrap().clone();
+        src_updated.insert("sidebarWidth".to_string(), json!(360));
+        src_updated.insert("agy.locale".to_string(), json!("ja"));
+        src_updated.insert("theme-preset-light".to_string(), json!("Solarized Light"));
+        src_updated.insert("hubSurfaceBackgroundColor".to_string(), json!("#000000"));
+        src_updated.insert("jetski.fontSize".to_string(), json!(15));
+        src_updated.insert("jetski.contrast".to_string(), json!("high"));
+        std::fs::write(&src_path, serde_json::to_string(&src_updated).unwrap()).unwrap();
+
+        let _count2 = sync_layout_between(&src_path, &dst_path, &real_home, &slot_home).unwrap();
+        let dst2: Value = serde_json::from_str(&std::fs::read_to_string(&dst_path).unwrap()).unwrap();
+        assert_eq!(dst2["sidebarWidth"], 360);
+        assert_eq!(dst2["agy.locale"], "en");
+        assert_eq!(dst2["theme-preset-light"], "樱花和纸");
+        assert_eq!(dst2["hubSurfaceBackgroundColor"], "#FFF0F5");
+        assert_eq!(dst2["jetski.fontSize"], 15);
+        assert_eq!(dst2["jetski.contrast"], "high");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
